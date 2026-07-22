@@ -580,10 +580,11 @@ void fmk_replayer_load(fmk_replayer_t *rp, const fmk_file_t *f)
             rp->ch[opl_ch].pan = f->track_pan[t];
             rp->ch[opl_ch].cur_vol = 63;   /* default to full volume */
             if (is4op) {
-                /* partner */
-                int partner = (opl_ch & 1) ? opl_ch - 1 : opl_ch + 1;
-                rp->ch[opl_ch].four_op_pair = (uint8_t)partner;
-                rp->ch[partner].four_op_pair = (uint8_t)opl_ch;
+                /* OPL3 4-op partner is main+3 (same convention as
+                   pair_partner()), NOT the adjacent channel. */
+                uint8_t partner = pair_partner(opl_ch);
+                rp->ch[opl_ch].four_op_pair = partner;
+                rp->ch[partner].four_op_pair = opl_ch;
                 rp->ch[partner].cur_vol = 63;
             }
         }
