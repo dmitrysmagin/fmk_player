@@ -269,13 +269,14 @@ static void set_freq_key(fmk_replayer_t *rp, int ci, uint8_t keyon)
 }
 
 /* volume: the FMK volume column stores an OPL *attenuation* directly
-   (0 = loudest, 63 = silent), NOT an inverted "volume".  FMKING writes the
-   column value straight into the carrier's 40h total-level field.  Verified
-   against carpet.dro and mouse.dro: the carrier-attenuation histogram exactly
-   mirrors the volume-column value histogram (value 0 dominant = loudest,
-   value 13 second, etc.).  Earlier builds inverted this (63 - vol) and only
-   appeared correct because most notes carry no volume column and fall back to
-   the instrument level (attenuation 0), coinciding with the value-0 case. */
+   (0 = loudest, 63 = silent), NOT an inverted "volume".  It is an ADDITIONAL
+   attenuation layered on top of the instrument's operator levels (see
+   apply_volume): the column value is added to both Mle and Cle, clamped to 63.
+   Verified against carpet.dro and mouse.dro.  Because most notes carry no
+   volume column (offset 0) the raw instrument levels show through, which is why
+   an earlier "write column straight to carrier" model appeared correct on the
+   carrier: with Cle == 0 the two are identical.  Earlier builds also inverted
+   this (63 - vol); that was wrong. */
 static uint8_t vol_to_att(uint8_t vol)
 {
     if (vol > 63) vol = 63;

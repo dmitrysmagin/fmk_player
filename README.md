@@ -37,9 +37,9 @@ UCRT64 include/lib path — adjust it to suit your environment.
 ## Usage
 
 ```sh
-fmkplay <file.fmk>                     # live SDL playback
+fmkplay <file.fmk>                        # live SDL playback
 fmkplay --wav [-t N] <file.fmk> [out.wav]   # render to WAV
-fmkplay --regdump [-t N] [-r FPS] <file.fmk>   # dump OPL registers to stdout
+fmkplay --regdump [-t N] <file.fmk>         # dump OPL registers to stdout
 ```
 
 Options:
@@ -47,9 +47,9 @@ Options:
 | Option | Meaning |
 | --- | --- |
 | `-t N`, `--max-seconds N` | stop after `N` seconds |
-| `-r FPS` | (regdump) emit one register-state line per `1/FPS` second; default is one line per sample |
 
-`--regdump` writes to stdout (diagnostic info goes to stderr); each line is
+`--regdump` writes to stdout (diagnostic info goes to stderr); it emits one line
+per musical tick (the song's base rate, ~50 Hz), each line being
 `<frame> <bank> <256 hex register bytes>`. This is the format the test harness
 compares against `.dro`-derived dumps.
 
@@ -58,7 +58,7 @@ Examples:
 ```sh
 fmkplay test/CARPET.FMK
 fmkplay --wav -t 30 test/MOUSE.FMK mouse.wav
-fmkplay --regdump -t 170 -r 50 test/KEYB.FMK > keyb_fmk.txt
+fmkplay --regdump -t 170 test/KEYB.FMK > keyb_fmk.txt
 ```
 
 ## Effect commands
