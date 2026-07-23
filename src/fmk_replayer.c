@@ -286,11 +286,29 @@ static void apply_volume(fmk_replayer_t *rp, int ci)
 {
     fmk_chan_t *c = &rp->ch[ci];
     uint8_t opl_ch = c->opl_ch;
-    uint8_t att = vol_to_att(c->cur_vol);
-    /* carrier operator gets the volume; modulator keeps its instrument level
-       unless overridden by Txx/Uxx.  Each channel (including 4-op partners) is
-       a plain 2-op voice, so only carrier op1 is scaled. */
-    write_op_reg(rp, opl_ch, 1, 0x40, (uint8_t)((c->inst_regs[3] & 0xC0) | att));
+    uint8_t vol = vol_to_att(c->cur_vol);
+    /* FMKING quirk: the volume column attenuates BOTH operators, not just the
+       carrier.  Unlike ST3-derived FM trackers (AdLib Tracker, etc.) which
+       scale only the CARRIER so the modulator keeps its instrument level and
+       the timbre is preserved as the note fades, FMKING ADDS the volume
+       attenuation to each operator's instrument base level (Mle/Cle), clamped
+       to 63.  The additive model (rather than overwriting) is what the DRO
+       captures show:
+         - the constant modulator/carrier offset is the instrument's own
+           Mle-Cle gap, preserved as volume changes
+           (carpet.dro ci4 slide: (29,63)(22,56)(15,49)(8,42)(1,35) -> both
+           step -7/row, car-mod = 34 = Cle-Mle throughout);
+         - when Mle==Cle the two operators move together identically
+           (mouse.dro ci14: (2,2)(3,3)(4,4)(5,5));
+         - a note with no volume column (vol offset 0) reproduces the raw
+           instrument levels (carpet.dro ci4 note-on (30,0) = Mle 30, Cle 0).
+       That is also why FMKING exposes SEPARATE modulator/carrier volume
+       commands (Txx / Uxx) for independent control.
+       Each operator keeps its own KSL scaling bits (0x40 bits 6-7). */
+    int m = (c->inst_regs[2] & 0x3F) + vol; if (m > 63) m = 63;
+    int cr = (c->inst_regs[3] & 0x3F) + vol; if (cr > 63) cr = 63;
+    write_op_reg(rp, opl_ch, 0, 0x40, (uint8_t)((c->inst_regs[2] & 0xC0) | m));  /* modulator */
+    write_op_reg(rp, opl_ch, 1, 0x40, (uint8_t)((c->inst_regs[3] & 0xC0) | cr)); /* carrier   */
 }
 
 /* decompress one packed pattern row set into cells[] */
