@@ -104,16 +104,19 @@ static int track_to_chan(const fmk_file_t *f, int track, uint8_t *opl_ch,
     uint8_t ch = opl - 1;          /* 1..18 -> 0..17 */
     uint8_t t = f->track_type[track];
     *is4op = (t == 6) ? 1 : 0;
+    /* FMKING does NOT collapse a 4-op pair into a single voice.  Each type-6
+       track drives its OWN OPL channel as a plain 2-op voice (its own
+       instrument, frequency and key-on); the only 4-op-specific action is
+       enabling the hardware pair-combine bit in reg 0x104 at init.  Verified
+       against MOUSE.DRO: the partner channels (voices 13/14/15 = ch12/13/14)
+       receive independent instrument loads and key-on writes, so we must not
+       redirect them onto their pair-main. */
+    *opl_ch = ch;
     if (*is4op) {
-        /* OPL3 4-op pairs are (c, c+3) with main c in {0,1,2,9,10,11} and
-           partner c+3.  Resolve the main channel for a raw channel ch. */
-        uint8_t main = ch;
-        if (ch >= 3 && ch <= 5) main = (uint8_t)(ch - 3);       /* 3,4,5 -> 0,1,2 */
-        else if (ch >= 12 && ch <= 14) main = (uint8_t)(ch - 3); /* 12,13,14 -> 9,10,11 */
-        *opl_ch = main;                      /* channel this track writes to */
-        *is4op_main = (ch == main) ? 1 : 0;
+        /* Report whether this channel is the *main* of its 4-op pair, used
+           only to set the correct 0x104 bit.  Mains are {0,1,2,9,10,11}. */
+        *is4op_main = ((ch <= 2) || (ch >= 9 && ch <= 11)) ? 1 : 0;
     } else {
-        *opl_ch = ch;
         *is4op_main = 0;
     }
     return 1;
@@ -206,30 +209,16 @@ static void apply_instrument(fmk_replayer_t *rp, int ci, uint8_t inst_idx)
     const fmk_instr_t *ins = &rp->f->instrs[inst_idx - 1];
     uint8_t opl_ch = c->opl_ch;
 
-    /* For 4-op: main track drives ops 0,1,2,3; partner drives 2,3.
-       We drive all 4 operators from the main track's instrument. */
-    if (c->is_4op && !c->is_4op_main) return; /* partner handled by main */
-
-    int nops = c->is_4op ? 4 : 2;
-    /* operator register sets: modulator(0), carrier(1) for 2op;
-       for 4op: op0=mo1,op1=ca1,op2=mo2,op3=ca2 */
-    uint8_t r20[4], r40[4], r60[4], r80[4], rE0[4];
-    /* map instrument's two-op (mod,car) to 4-op layout */
-    if (c->is_4op) {
-        /* mo1 = mod, ca1 = car, mo2 = mod, ca2 = car (FM FM default) */
-        r20[0]=ins->mam; r20[1]=ins->cam; r20[2]=ins->mam; r20[3]=ins->cam;
-        r40[0]=ins->mle; r40[1]=ins->cle; r40[2]=ins->mle; r40[3]=ins->cle;
-        r60[0]=ins->mat; r60[1]=ins->cat; r60[2]=ins->mat; r60[3]=ins->cat;
-        r80[0]=ins->msu; r80[1]=ins->csu; r80[2]=ins->msu; r80[3]=ins->csu;
-        rE0[0]=ins->mwa; rE0[1]=ins->cwa; rE0[2]=ins->mwa; rE0[3]=ins->cwa;
-    } else {
-        r20[0]=ins->mam; r20[1]=ins->cam;
-        r40[0]=ins->mle; r40[1]=ins->cle;
-        r60[0]=ins->mat; r60[1]=ins->cat;
-        r80[0]=ins->msu; r80[1]=ins->csu;
-        rE0[0]=ins->mwa; rE0[1]=ins->cwa;
-        nops = 2;
-    }
+    /* Every track (including type-6 4-op tracks) is programmed as a plain
+       2-op voice on its own channel: modulator(op0) + carrier(op1).  The two
+       channels of a 4-op pair are combined in hardware via reg 0x104. */
+    int nops = 2;
+    uint8_t r20[2], r40[2], r60[2], r80[2], rE0[2];
+    r20[0]=ins->mam; r20[1]=ins->cam;
+    r40[0]=ins->mle; r40[1]=ins->cle;
+    r60[0]=ins->mat; r60[1]=ins->cat;
+    r80[0]=ins->msu; r80[1]=ins->csu;
+    rE0[0]=ins->mwa; rE0[1]=ins->cwa;
 
     for (int o = 0; o < nops; o++) {
         write_op_reg(rp, opl_ch, o, 0x20, r20[o]);
@@ -242,12 +231,7 @@ static void apply_instrument(fmk_replayer_t *rp, int ci, uint8_t inst_idx)
     /* C0h register: feedback + connection + (opl3) 4op connect handled separately.
        fee = C0h+ of instrument: bits0-2 fb, bit3 connect. */
     uint8_t c0 = ins->fee & 0x0F;
-    if (rp->opl3 && c->is_4op) {
-        /* 4-op connection register at 0xC0..0xC8 sets bit4 */
-        write_chan_reg(rp, opl_ch, 0xC0, (uint8_t)(c0 | 0x10));
-    } else {
-        write_chan_reg(rp, opl_ch, 0xC0, c0);
-    }
+    write_chan_reg(rp, opl_ch, 0xC0, c0);
 
     /* pan handling via C0h bit4-5 (opl3 stereo extension).
        FMK pan is L/R swapped relative to OPL: pan=0(left)->0x20(right bit),
@@ -273,15 +257,8 @@ static void write_freq(fmk_replayer_t *rp, int ci, uint16_t fnum, uint8_t block,
 
     write_chan_reg(rp, opl_ch, 0xA0, b0);
     write_chan_reg(rp, opl_ch, 0xB0, b1);
-
-    if (c->is_4op && c->is_4op_main) {
-        /* Second 2-op half of the 4op pair (partner = main + 3).  In OPL3
-           4-op mode the voice is gated solely by the main channel's key-on;
-           FMKING never sets key-on on the partner, so mask off bit 5. */
-        uint8_t opl_ch2 = pair_partner(opl_ch);
-        write_chan_reg(rp, opl_ch2, 0xA0, b0);
-        write_chan_reg(rp, opl_ch2, 0xB0, (uint8_t)(b1 & ~0x20));
-    }
+    /* No partner write: each type-6 track drives its own channel; the pair is
+       combined only in hardware (reg 0x104).  Matches MOUSE.DRO. */
 }
 
 /* set frequency + keyon for a channel from its current base note */
@@ -291,15 +268,18 @@ static void set_freq_key(fmk_replayer_t *rp, int ci, uint8_t keyon)
     write_freq(rp, ci, c->cur_fnum, c->cur_block, keyon);
 }
 
-/* volume: map 0-63 to OPL attenuation (0=63 loud). */
+/* volume: the FMK volume column stores an OPL *attenuation* directly
+   (0 = loudest, 63 = silent), NOT an inverted "volume".  FMKING writes the
+   column value straight into the carrier's 40h total-level field.  Verified
+   against carpet.dro and mouse.dro: the carrier-attenuation histogram exactly
+   mirrors the volume-column value histogram (value 0 dominant = loudest,
+   value 13 second, etc.).  Earlier builds inverted this (63 - vol) and only
+   appeared correct because most notes carry no volume column and fall back to
+   the instrument level (attenuation 0), coinciding with the value-0 case. */
 static uint8_t vol_to_att(uint8_t vol)
 {
-    /* FMK volume: 63 = loudest, 0 = silent.  OPL 40h attenuation is the
-       inverse (0 = loudest), so attenuation = 63 - volume.  This matches
-       FMKING.EXE (`not al; and al,0x3F`) and FMKTECH ("volume 63 is really
-       attenuation 0"). */
     if (vol > 63) vol = 63;
-    return (uint8_t)(63 - vol);
+    return vol;
 }
 
 static void apply_volume(fmk_replayer_t *rp, int ci)
@@ -307,17 +287,10 @@ static void apply_volume(fmk_replayer_t *rp, int ci)
     fmk_chan_t *c = &rp->ch[ci];
     uint8_t opl_ch = c->opl_ch;
     uint8_t att = vol_to_att(c->cur_vol);
-    /* carrier operators get the volume; modulator keeps its instrument level
-       unless overridden by Txx/Uxx. Simplification: apply to carriers. */
-    if (c->is_4op) {
-        write_op_reg(rp, opl_ch, 1, 0x40, (uint8_t)((c->inst_regs[3] & 0xC0) | att));
-        write_op_reg(rp, opl_ch, 3, 0x40, (uint8_t)((c->inst_regs[3] & 0xC0) | att));
-        if (!c->is_4op_main) {
-            /* partner track volume also scales carrier op 3 */
-        }
-    } else {
-        write_op_reg(rp, opl_ch, 1, 0x40, (uint8_t)((c->inst_regs[3] & 0xC0) | att));
-    }
+    /* carrier operator gets the volume; modulator keeps its instrument level
+       unless overridden by Txx/Uxx.  Each channel (including 4-op partners) is
+       a plain 2-op voice, so only carrier op1 is scaled. */
+    write_op_reg(rp, opl_ch, 1, 0x40, (uint8_t)((c->inst_regs[3] & 0xC0) | att));
 }
 
 /* decompress one packed pattern row set into cells[] */
@@ -438,17 +411,17 @@ static void handle_row(fmk_replayer_t *rp)
                 c->note_on = 0;
                 /* FMKING writes B0 = 0x1C (key-off) on a cut note */
                 write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
-                if (c->is_4op && c->is_4op_main)
-                    write_chan_reg(rp, pair_partner(opl_ch), 0xB0, 0x1C);
             } else if (cl->note >= 1 && cl->note <= 253) {
-                /* Command 22 = 'V' (undocumented; the "'V'-command fix" in
-                   HISTORY.TXT v1.03).  V is a legato / tie: it changes the
-                   note's frequency WITHOUT re-keying the OPL envelope, so a
-                   held note glides to the new pitch and the attack does not
-                   retrigger.  In CARPET the bass track (ch5) carries V00 on
-                   every row (495 fnum changes, only 25 key-drops) — verified
-                   against carpet.dro. */
-                int legato = ((cl->flags & 0x08) && cl->cmd == 22);
+                /* Command 22 = 'V' is NOT a legato/tie.  FMKING's effect
+                   dispatcher has no case for command 22, so it does nothing
+                   special: a row carrying a real note always retriggers the
+                   channel (key-off then key-on), regardless of any command.
+                   This matters because CARPET's bass patch ("Bass 295",
+                   instr 1) is percussive — carrier EG-type=0, sustain-level=0
+                   — so a held key attacks once and decays to silence.  The
+                   bass stays audible only because every note re-keys it.
+                   (An earlier build treated V as a tie and suppressed the
+                   key, which made the bass fade out.) */
                 /* Track "type" (FMKTECH settings bits 0-2): 0=normal,
                    1=hihat, 2=cymbal, 3=tom, 4=snare, 5=bass, 6=4op.
                    FMKING only ORs the 0xB0 key-on bit for types 0 and 6
@@ -464,9 +437,8 @@ static void handle_row(fmk_replayer_t *rp)
                 /* Ensure the channel's operators are programmed.  FMK sets
                    the instrument once per track; subsequent notes arrive
                    without an instrument byte, so re-apply the last one.
-                   cur_instr is 1-based (0 = none).  A legato note never
-                   re-applies the instrument (that would reset the envelope). */
-                if (!legato && !instr_applied && c->cur_instr > 0 &&
+                   cur_instr is 1-based (0 = none). */
+                if (!instr_applied && c->cur_instr > 0 &&
                     c->cur_instr <= rp->f->num_instrs)
                     apply_instrument(rp, ci, c->cur_instr);
                 c->cur_note = cl->note;
@@ -482,13 +454,6 @@ static void handle_row(fmk_replayer_t *rp)
                     c->vib_depth = 0; c->vib_phase = 0;
                     c->trem_depth = 0; c->trem_phase = 0;
                     set_freq_key(rp, ci, 0);
-                } else if (legato) {
-                    /* Tie: update the frequency with the key held on.  No
-                       key-off edge -> no envelope retrigger.  Leave any
-                       running vibrato/tremolo LFO untouched so it carries
-                       across the tie. */
-                    c->note_on = 1;
-                    set_freq_key(rp, ci, 1);
                 } else {
                     c->note_on = 1;
                     /* A new note stops any running vibrato/tremolo LFO and
@@ -503,8 +468,6 @@ static void handle_row(fmk_replayer_t *rp)
                        decays to silence and repeated notes never restart it.
                        The DRO capture shows a fixed B0=0x1C key-off write. */
                     write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
-                    if (c->is_4op && c->is_4op_main)
-                        write_chan_reg(rp, pair_partner(opl_ch), 0xB0, 0x1C);
                     set_freq_key(rp, ci, 1);
                 }
                 /* restore any previously-set volume (instrument reset it) */
@@ -556,7 +519,7 @@ static void handle_tick_effects(fmk_replayer_t *rp)
             int att = (int)vol_to_att(c->cur_vol) - delta; /* +lfo => louder */
             if (att < 0) att = 0;
             if (att > 63) att = 63;
-            uint8_t op = c->is_4op ? 3 : 1;
+            uint8_t op = 1;
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | (att & 0x3F)));
         }
@@ -616,14 +579,14 @@ void fmk_replayer_load(fmk_replayer_t *rp, const fmk_file_t *f)
             rp->ch[opl_ch].is_4op = is4op;
             rp->ch[opl_ch].is_4op_main = is4op_main;
             rp->ch[opl_ch].pan = f->track_pan[t];
-            rp->ch[opl_ch].cur_vol = 63;   /* default to full volume */
+            rp->ch[opl_ch].cur_vol = 0;    /* default = attenuation 0 (loudest) */
             if (is4op) {
                 /* OPL3 4-op partner is main+3 (same convention as
                    pair_partner()), NOT the adjacent channel. */
                 uint8_t partner = pair_partner(opl_ch);
                 rp->ch[opl_ch].four_op_pair = partner;
                 rp->ch[partner].four_op_pair = opl_ch;
-                rp->ch[partner].cur_vol = 63;
+                rp->ch[partner].cur_vol = 0;
             }
         }
     }
@@ -680,8 +643,11 @@ void fmk_replayer_opl_init(fmk_replayer_t *rp)
     if (rp->opl3) {
         uint8_t nv = 0;
         for (int i = 0; i < FMK_MAX_CH; i++) {
-            if (rp->ch[i].is_4op && rp->ch[i].is_4op_main) {
+            if (rp->ch[i].is_4op) {
+                /* map any half of a 4-op pair to its pair-main channel */
                 uint8_t c = rp->ch[i].opl_ch;
+                if (c >= 3 && c <= 5) c = (uint8_t)(c - 3);
+                else if (c >= 12 && c <= 14) c = (uint8_t)(c - 3);
                 uint8_t bit = (c < 3) ? c : (uint8_t)(c - 6);
                 nv |= (uint8_t)(1 << bit);
             }
@@ -757,19 +723,21 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             handle_row(rp);
         }
         break;
-    case 4: /* Dxx volume slides.  Dxy: x=up, y=down.  DFx/DxF = fine (once). */
+    case 4: /* Dxx volume slides.  Dxy: x=up, y=down.  DFx/DxF = fine (once).
+              cur_vol is OPL attenuation (0=loudest, 63=silent), so "up"
+              (louder) DECREASES it and "down" INCREASES it. */
     {
         c->vol_slide = info;
         int v = (int)c->cur_vol;
         int changed = 0;
         if ((info & 0x0F) == 0x0F) {          /* DxF fine up by x */
-            if (rowtick) { v += (info >> 4); changed = 1; }
+            if (rowtick) { v -= (info >> 4); changed = 1; }
         } else if ((info & 0xF0) == 0xF0) {   /* DFy fine down by y */
-            if (rowtick) { v -= (info & 0x0F); changed = 1; }
+            if (rowtick) { v += (info & 0x0F); changed = 1; }
         } else if ((info & 0x0F) == 0x00) {   /* Dx0 up by x (every 5th tick) */
-            if (rp->tick % 5 == 0) { v += (info >> 4); changed = 1; }
+            if (rp->tick % 5 == 0) { v -= (info >> 4); changed = 1; }
         } else if ((info & 0xF0) == 0x00) {   /* D0y down by y (every 5th tick) */
-            if (rp->tick % 5 == 0) { v -= (info & 0x0F); changed = 1; }
+            if (rp->tick % 5 == 0) { v += (info & 0x0F); changed = 1; }
         }
         if (changed) {
             if (v < 0) v = 0;
@@ -846,7 +814,6 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
                 uint8_t shift = (x==1)?0:(x==2)?6:(x==3)?4:(x==4)?0:(x==5)?4:(x==6)?0:(x==7)?0:0;
                 uint8_t mask = (x==7)?0xF8:0x0F;
                 uint8_t op = 1;
-                if (c->is_4op) op = 3;
                 uint8_t cur = read_op_reg(rp, c->opl_ch, op, base);
                 uint8_t val = (uint8_t)((cur & mask) | (y << shift));
                 write_op_reg(rp, c->opl_ch, op, base, val);
@@ -865,7 +832,6 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
                 uint8_t shift = (x==1)?0:(x==2)?6:(x==3)?4:(x==4)?0:(x==5)?4:(x==6)?0:(x==7)?0:0;
                 uint8_t mask = (x==7)?0xF8:0x0F;
                 uint8_t op = 0;
-                if (c->is_4op) op = 2;
                 uint8_t cur = read_op_reg(rp, c->opl_ch, op, base);
                 uint8_t val = (uint8_t)((cur & mask) | (y << shift));
                 write_op_reg(rp, c->opl_ch, op, base, val);
@@ -875,7 +841,7 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
     case 14: /* N0x set waveform */
         c->wave_sel = info & 0x07;
         {
-            uint8_t op = 1; if (c->is_4op) op = 3;
+            uint8_t op = 1;
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0xE0);
             write_op_reg(rp, c->opl_ch, op, 0xE0, (uint8_t)((cur & 0xF8) | c->wave_sel));
         }
@@ -901,7 +867,7 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
     case 20: /* Txx modulator volume */
         c->mod_vol = info;
         {
-            uint8_t op = 0; if (c->is_4op) op = 2;
+            uint8_t op = 0;
             uint8_t att = vol_to_att(info);
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | att));
@@ -910,15 +876,15 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
     case 21: /* Uxx carrier volume */
         c->car_vol = info;
         {
-            uint8_t op = 1; if (c->is_4op) op = 3;
+            uint8_t op = 1;
             uint8_t att = vol_to_att(info);
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | att));
         }
         break;
-    case 22: /* Vxx = legato / tie: handled at note time in handle_row.
-                The note-on branch sets the new pitch without a key-off edge,
-                so there is nothing to do here (info is always 00). */
+    case 22: /* Vxx: FMKING has no dispatcher case for command 22, so it is a
+                no-op.  Real notes retrigger normally in handle_row; nothing to
+                do per tick (info is always 00). */
         break;
     default:
         break;
