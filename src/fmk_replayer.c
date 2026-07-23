@@ -441,11 +441,21 @@ static void handle_row(fmk_replayer_t *rp)
                 if (c->is_4op && c->is_4op_main)
                     write_chan_reg(rp, pair_partner(opl_ch), 0xB0, 0x1C);
             } else if (cl->note >= 1 && cl->note <= 253) {
+                /* Command 22 = 'V' (undocumented; the "'V'-command fix" in
+                   HISTORY.TXT v1.03).  V is a legato / tie: it changes the
+                   note's frequency WITHOUT re-keying the OPL envelope, so a
+                   held note glides to the new pitch and the attack does not
+                   retrigger.  In CARPET the bass track (ch5) carries V00 on
+                   every row (495 fnum changes, only 25 key-drops) — verified
+                   against carpet.dro. */
+                int legato = ((cl->flags & 0x08) && cl->cmd == 22);
                 /* Ensure the channel's operators are programmed.  FMK sets
                    the instrument once per track; subsequent notes arrive
                    without an instrument byte, so re-apply the last one.
-                   cur_instr is 1-based (0 = none). */
-                if (!instr_applied && c->cur_instr > 0 && c->cur_instr <= rp->f->num_instrs)
+                   cur_instr is 1-based (0 = none).  A legato note never
+                   re-applies the instrument (that would reset the envelope). */
+                if (!legato && !instr_applied && c->cur_instr > 0 &&
+                    c->cur_instr <= rp->f->num_instrs)
                     apply_instrument(rp, ci, c->cur_instr);
                 c->cur_note = cl->note;
                 uint16_t fn; uint8_t bl;
@@ -454,21 +464,29 @@ static void handle_row(fmk_replayer_t *rp)
                 c->cur_block = bl;
                 c->note_on = 1;
                 c->cut = 0;
-                /* A new note stops any running vibrato/tremolo LFO and resets
-                   its phase.  If this row also carries an H/R command it will
-                   re-arm the depth (handle_effect runs after the note below),
-                   so the LFO restarts cleanly from phase 0. */
-                c->vib_depth = 0; c->vib_phase = 0;
-                c->trem_depth = 0; c->trem_phase = 0;
-                /* FMKING keys the channel OFF before every note-on so the
-                   OPL envelope generator retriggers from attack.  Without
-                   this, a percussive patch (EGT off / sustain-level 15)
-                   decays to silence and repeated notes never restart it.
-                   The DRO capture shows a fixed B0=0x1C key-off write. */
-                write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
-                if (c->is_4op && c->is_4op_main)
-                    write_chan_reg(rp, pair_partner(opl_ch), 0xB0, 0x1C);
-                set_freq_key(rp, ci, 1);
+                if (legato) {
+                    /* Tie: update the frequency with the key held on.  No
+                       key-off edge -> no envelope retrigger.  Leave any
+                       running vibrato/tremolo LFO untouched so it carries
+                       across the tie. */
+                    set_freq_key(rp, ci, 1);
+                } else {
+                    /* A new note stops any running vibrato/tremolo LFO and
+                       resets its phase.  If this row also carries an H/R
+                       command it will re-arm the depth (handle_effect runs
+                       after the note below), so the LFO restarts from phase 0. */
+                    c->vib_depth = 0; c->vib_phase = 0;
+                    c->trem_depth = 0; c->trem_phase = 0;
+                    /* FMKING keys the channel OFF before every note-on so the
+                       OPL envelope generator retriggers from attack.  Without
+                       this, a percussive patch (EGT off / sustain-level 15)
+                       decays to silence and repeated notes never restart it.
+                       The DRO capture shows a fixed B0=0x1C key-off write. */
+                    write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
+                    if (c->is_4op && c->is_4op_main)
+                        write_chan_reg(rp, pair_partner(opl_ch), 0xB0, 0x1C);
+                    set_freq_key(rp, ci, 1);
+                }
                 /* restore any previously-set volume (instrument reset it) */
                 if (c->vol_set)
                     apply_volume(rp, ci);
@@ -877,6 +895,10 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | att));
         }
+        break;
+    case 22: /* Vxx = legato / tie: handled at note time in handle_row.
+                The note-on branch sets the new pitch without a key-off edge,
+                so there is nothing to do here (info is always 00). */
         break;
     default:
         break;
