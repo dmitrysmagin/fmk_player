@@ -449,6 +449,18 @@ static void handle_row(fmk_replayer_t *rp)
                    every row (495 fnum changes, only 25 key-drops) — verified
                    against carpet.dro. */
                 int legato = ((cl->flags & 0x08) && cl->cmd == 22);
+                /* Track "type" (FMKTECH settings bits 0-2): 0=normal,
+                   1=hihat, 2=cymbal, 3=tom, 4=snare, 5=bass, 6=4op.
+                   FMKING only ORs the 0xB0 key-on bit for types 0 and 6
+                   (its per-track gate remaps those to the value 1); the
+                   rhythm-instrument types 1-5 have their frequency written
+                   but the key bit is left clear.  Those voices sound only
+                   through OPL rhythm mode (reg 0xBD), which is gated by the
+                   global rhythm flag.  Reverse-engineered from FMKING's note
+                   path (`cmp [di-0x5894],1` -> only then `or al,0x20`).
+                   CARPET uses no rhythm tracks, so this path is inert there. */
+                int rhythm_type = (f->track_type[t] >= 1 &&
+                                   f->track_type[t] <= 5);
                 /* Ensure the channel's operators are programmed.  FMK sets
                    the instrument once per track; subsequent notes arrive
                    without an instrument byte, so re-apply the last one.
@@ -462,15 +474,23 @@ static void handle_row(fmk_replayer_t *rp)
                 note_to_fb(cl->note, &fn, &bl);
                 c->cur_fnum = fn;
                 c->cur_block = bl;
-                c->note_on = 1;
                 c->cut = 0;
-                if (legato) {
+                if (rhythm_type) {
+                    /* Write the pitch but never set the 0xB0 key bit; the
+                       envelope is not retriggered through the channel key. */
+                    c->note_on = 0;
+                    c->vib_depth = 0; c->vib_phase = 0;
+                    c->trem_depth = 0; c->trem_phase = 0;
+                    set_freq_key(rp, ci, 0);
+                } else if (legato) {
                     /* Tie: update the frequency with the key held on.  No
                        key-off edge -> no envelope retrigger.  Leave any
                        running vibrato/tremolo LFO untouched so it carries
                        across the tie. */
+                    c->note_on = 1;
                     set_freq_key(rp, ci, 1);
                 } else {
+                    c->note_on = 1;
                     /* A new note stops any running vibrato/tremolo LFO and
                        resets its phase.  If this row also carries an H/R
                        command it will re-arm the depth (handle_effect runs
