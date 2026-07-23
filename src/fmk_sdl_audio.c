@@ -17,7 +17,12 @@ static volatile int    g_stop_requested;
 
 static void opl_write(void *ctx, uint16_t reg, uint8_t val)
 {
-    OPL3_WriteReg((opl3_chip *)ctx, reg, val);
+    /* Buffered write (as DOSBox does): spaces consecutive writes by
+       OPL_WRITEBUF_DELAY samples so a key-off immediately followed by a
+       key-on retriggers the envelope.  Immediate writes hide the intermediate
+       key-off from the envelope generator, making percussive voices (EG-type
+       0, e.g. CARPET's bass) decay to silence instead of re-attacking. */
+    OPL3_WriteRegBuffered((opl3_chip *)ctx, reg, val);
 }
 
 static void callback(void *userdata, uint8_t *stream, int len)
