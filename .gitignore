@@ -1,11 +1,15 @@
 *.o
 *.d
 *.exe
-wmplay
 .build_tmp
 *.rsp
 *.wav
 *.log
-*.txt
 .vscode
 build
+.claude
+test/*.txt
+test/*.err
+test/__pycache__
+re/*
+srctest
