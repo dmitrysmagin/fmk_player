@@ -642,10 +642,20 @@ void fmk_replayer_opl_init(fmk_replayer_t *rp)
     opl_write_r(rp, 0x08, 0x40);   /* NTS: note-select */
     opl_write_r(rp, 0xBD, 0x00);   /* rhythm / AM-VIB depth off */
 
-    /* FMKING programs a default patch into every channel/operator at init.
-       Idle channels retain these values; the observed defaults are
+    /* FMKING programs a default patch into every channel/operator at init,
+       but ONLY across the first OPL bank (the 9 channels 0..8).  Its init
+       routine (code.asm @0x2456 and @0x2547) runs two loops of exactly 9
+       iterations (`cmp byte [bp-2],0x8; ja`), indexing the 9 bank-0 operator
+       base offsets from the table at DS:0x19d5.  The bank-1 channels (9..17,
+       i.e. voices 10..18) are NEVER default-patched: they receive register
+       writes only when a track actually plays a note on them (apply_instrument
+       programs every operator register on note-on).  So a bank-1 voice with no
+       notes — e.g. SURROUND's voices 16/17/18 — stays at its power-on-zero
+       state, exactly as the DRO captures show.  Programming all 18 channels
+       here wrongly stamped the default patch onto those idle upper voices.
+       Idle bank-0 channels retain these values; the observed defaults are
        20h=0x01, 40h=0x10, 60h=0xF0, 80h=0x77, E0h=0x01, C0h=0x01. */
-    for (int ch = 0; ch < FMK_MAX_CH; ch++) {
+    for (int ch = 0; ch < 9; ch++) {
         for (int slot = 0; slot <= 3; slot += 3) {
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x20, 0x01);
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x40, 0x10);
