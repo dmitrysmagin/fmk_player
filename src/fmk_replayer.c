@@ -664,7 +664,11 @@ void fmk_replayer_opl_init(fmk_replayer_t *rp)
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0xE0, 0x01);
         }
         write_chan_reg(rp, (uint8_t)ch, 0xC0, 0x01);
-        write_chan_reg(rp, (uint8_t)ch, 0xB0, 0x01);
+        /* FMKING's init loops (code.asm @0x2456/@0x2547) touch only the
+           20/40/60/80/E0 operator blocks and the C0 channel reg; they never
+           write A0/B0.  So an idle channel's key-on/frequency stays at the
+           power-on zero, not 0x01 — writing B0 here left a spurious 0x01 on
+           every idle bank-0 channel (e.g. SURROUND voice 7 between notes). */
     }
     /* set 4-op channels: enable the right pairs in the 0x104 register.
        OPL3 pairs are (c,c+3) with c in {0,1,2,9,10,11}; bit k enables
