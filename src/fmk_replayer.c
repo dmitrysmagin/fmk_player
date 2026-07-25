@@ -4,9 +4,8 @@
 
 /* OPL note frequency mapping.  The FMK note byte is packed as
    octave*16 + semitone (NOT a linear 1..96 index): block = note>>4,
-   semitone = note&0x0F.  The fnum tables are taken verbatim from
-   FMKING.EXE (fnum-low @DS:0x27, fnum-hi @DS:0x45), giving the 12
-   combined F-numbers 0x159..0x28B (a re-tuned AdLib table). */
+   semitone = note&0x0F.
+*/
 static const uint16_t g_fnum_tab[12] = {
     0x159, 0x16D, 0x183, 0x19A, 0x1B3, 0x1CC,
     0x1E8, 0x205, 0x223, 0x244, 0x267, 0x28B
@@ -54,13 +53,15 @@ static void note_add_fb(uint8_t note, int add, uint16_t *fnum, uint8_t *block)
  *   "Speed table for vibrato and tremolo".  The effect's speed nibble x
  *   indexes it: each tick the 8-bit phase advances by g_speedtab[x].
  *
- * Formula (empirically confirmed against a real DOSBox OPL3 capture,
- * carpet.dro: Hx=10,y=3 on a fnum=345 note fit to err=1):
- *   phase   += g_speedtab[x];              (wraps mod 256)
- *   delta    = (g_lfo_sine[phase] * 6 * y) >> 8;
- *   vibrato: fnum = base_fnum + delta;
- *   tremolo: attenuation = base_att - delta; (louder/quieter swing)
- * y=3 gives a peak fnum swing of ~+/-9, matching the capture. */
+ * Formula (taken directly from FMKING's disassembly - see re/code.asm):
+ *   vibrato handler @0x33CF, tremolo handler @0x415F.  Each tick:
+ *     phase  += g_speedtab[x];                   (byte, wraps mod 256)
+ *     offset  = (signed)g_lfo_sine[phase] / divisor;   (x86 idiv, trunc->0)
+ *   where divisor = (16 - y) for vibrato and (17 - y) for tremolo, y = the
+ *   depth nibble.  A larger depth => smaller divisor => wider swing.
+ *     vibrato: fnum = base_fnum + offset;
+ *     tremolo: attenuation = base_att + offset;
+ *   e.g. vibrato y=1 -> 127/15 = +/-8, matching SURROUND.dro (pp=16). */
 static const signed char g_lfo_sine[256] = {
        1,    4,    7,   10,   13,   16,   20,   23,   26,   29,   32,   35,   38,   41,   44,   47,
       49,   52,   55,   58,   61,   63,   66,   69,   71,   74,   76,   79,   81,   84,   86,   88,
@@ -84,11 +85,13 @@ static const uint8_t g_speedtab[17] = {
     0, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31
 };
 
-/* signed LFO value for the current phase, scaled by depth nibble y.
- * Matches FMKING: (sine * 6 * y) >> 8. */
-static int lfo_value(uint8_t phase, uint8_t depth)
+/* signed LFO offset for the current phase.  FMKING divides the signed sine
+ * table value by a depth-dependent divisor (x86 idiv, truncates toward zero):
+ * vibrato divisor = 16 - depth, tremolo divisor = 17 - depth. */
+static int lfo_value(uint8_t phase, int divisor)
 {
-    return ((int)g_lfo_sine[phase] * 6 * (int)depth) >> 8;
+    if (divisor < 1) divisor = 1;
+    return (int)g_lfo_sine[phase] / divisor;
 }
 
 /* map FMK track -> channel. Returns 1 if valid, 0 if none/unused.
@@ -104,13 +107,6 @@ static int track_to_chan(const fmk_file_t *f, int track, uint8_t *opl_ch,
     uint8_t ch = opl - 1;          /* 1..18 -> 0..17 */
     uint8_t t = f->track_type[track];
     *is4op = (t == 6) ? 1 : 0;
-    /* FMKING does NOT collapse a 4-op pair into a single voice.  Each type-6
-       track drives its OWN OPL channel as a plain 2-op voice (its own
-       instrument, frequency and key-on); the only 4-op-specific action is
-       enabling the hardware pair-combine bit in reg 0x104 at init.  Verified
-       against MOUSE.DRO: the partner channels (voices 13/14/15 = ch12/13/14)
-       receive independent instrument loads and key-on writes, so we must not
-       redirect them onto their pair-main. */
     *opl_ch = ch;
     if (*is4op) {
         /* Report whether this channel is the *main* of its 4-op pair, used
@@ -132,14 +128,6 @@ static void opl_write_r(fmk_replayer_t *rp, uint16_t reg, uint8_t val)
     rp->opl_write(rp->opl_ctx, reg, val);
 }
 
-/* Write an operator register.  'ch' is the OPL channel (0..17), 'slot' is
-   0 for the modulator or 3 for the carrier (the +3 gap in OPL layout).
-
-   OPL operator register offsets within each block (20h/40h/60h/80h/E0h)
-   are non-linear due to the YM3812 operator layout:
-     ch 0: mod @ 0x00, car @ 0x03     ch 1: 0x01/0x04    ch 2: 0x02/0x05
-     ch 3: mod @ 0x08, car @ 0x0B     ch 4: 0x09/0x0C    ch 5: 0x0A/0x0D
-     ch 6: mod @ 0x10, car @ 0x13     ch 7: 0x11/0x14    ch 8: 0x12/0x15 */
 static void write_op_reg_ch(fmk_replayer_t *rp, uint8_t ch, uint8_t slot, uint8_t base, uint8_t val)
 {
     uint8_t bank = (ch >= 9) ? 1 : 0;
@@ -257,8 +245,6 @@ static void write_freq(fmk_replayer_t *rp, int ci, uint16_t fnum, uint8_t block,
 
     write_chan_reg(rp, opl_ch, 0xA0, b0);
     write_chan_reg(rp, opl_ch, 0xB0, b1);
-    /* No partner write: each type-6 track drives its own channel; the pair is
-       combined only in hardware (reg 0x104).  Matches MOUSE.DRO. */
 }
 
 /* set frequency + keyon for a channel from its current base note */
@@ -272,11 +258,7 @@ static void set_freq_key(fmk_replayer_t *rp, int ci, uint8_t keyon)
    (0 = loudest, 63 = silent), NOT an inverted "volume".  It is an ADDITIONAL
    attenuation layered on top of the instrument's operator levels (see
    apply_volume): the column value is added to both Mle and Cle, clamped to 63.
-   Verified against carpet.dro and mouse.dro.  Because most notes carry no
-   volume column (offset 0) the raw instrument levels show through, which is why
-   an earlier "write column straight to carrier" model appeared correct on the
-   carrier: with Cle == 0 the two are identical.  Earlier builds also inverted
-   this (63 - vol); that was wrong. */
+*/
 static uint8_t vol_to_att(uint8_t vol)
 {
     if (vol > 63) vol = 63;
@@ -293,19 +275,8 @@ static void apply_volume(fmk_replayer_t *rp, int ci)
        scale only the CARRIER so the modulator keeps its instrument level and
        the timbre is preserved as the note fades, FMKING ADDS the volume
        attenuation to each operator's instrument base level (Mle/Cle), clamped
-       to 63.  The additive model (rather than overwriting) is what the DRO
-       captures show:
-         - the constant modulator/carrier offset is the instrument's own
-           Mle-Cle gap, preserved as volume changes
-           (carpet.dro ci4 slide: (29,63)(22,56)(15,49)(8,42)(1,35) -> both
-           step -7/row, car-mod = 34 = Cle-Mle throughout);
-         - when Mle==Cle the two operators move together identically
-           (mouse.dro ci14: (2,2)(3,3)(4,4)(5,5));
-         - a note with no volume column (vol offset 0) reproduces the raw
-           instrument levels (carpet.dro ci4 note-on (30,0) = Mle 30, Cle 0).
-       That is also why FMKING exposes SEPARATE modulator/carrier volume
-       commands (Txx / Uxx) for independent control.
-       Each operator keeps its own KSL scaling bits (0x40 bits 6-7). */
+       to 63.
+    */
     int m = (c->inst_regs[2] & 0x3F) + vol; if (m > 63) m = 63;
     int cr = (c->inst_regs[3] & 0x3F) + vol; if (cr > 63) cr = 63;
     write_op_reg(rp, opl_ch, 0, 0x40, (uint8_t)((c->inst_regs[2] & 0xC0) | m));  /* modulator */
@@ -523,24 +494,27 @@ static void handle_tick_effects(fmk_replayer_t *rp)
            matches FMKING (verified in carpet.dro: ch6 keeps vibrating through
            pat5 with no H command). */
         if (c->vib_depth) {
-            c->vib_phase = (uint8_t)(c->vib_phase +
-                g_speedtab[c->vib_speed <= 16 ? c->vib_speed : 16]); /* wraps mod 256 */
-            int off = lfo_value(c->vib_phase, c->vib_depth);
+            /* FMKING computes the offset from the CURRENT phase, writes the
+               fnum, and only THEN advances the phase.  Advancing
+               first would run the LFO a tick ahead of the real player. */
+            int off = lfo_value(c->vib_phase, 16 - (int)c->vib_depth);
             int f = (int)c->cur_fnum + off;
             if (f < 0) f = 0;
             if (f > 0x3FF) f = 0x3FF;
             write_freq(rp, ci, (uint16_t)f, c->cur_block, c->note_on);
+            c->vib_phase = (uint8_t)(c->vib_phase +
+                g_speedtab[c->vib_speed <= 16 ? c->vib_speed : 16]); /* wraps mod 256 */
         }
         if (c->trem_depth) {
-            c->trem_phase = (uint8_t)(c->trem_phase +
-                g_speedtab[c->trem_speed <= 16 ? c->trem_speed : 16]);
-            int delta = lfo_value(c->trem_phase, c->trem_depth);
-            int att = (int)vol_to_att(c->cur_vol) - delta; /* +lfo => louder */
+            int delta = lfo_value(c->trem_phase, 17 - (int)c->trem_depth);
+            int att = (int)vol_to_att(c->cur_vol) + delta; /* FMKING: base_att + offset */
             if (att < 0) att = 0;
             if (att > 63) att = 63;
             uint8_t op = 1;
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | (att & 0x3F)));
+            c->trem_phase = (uint8_t)(c->trem_phase +
+                g_speedtab[c->trem_speed <= 16 ? c->trem_speed : 16]);
         }
 
         uint8_t cmd = c->cur_cmd;
@@ -640,7 +614,16 @@ void fmk_replayer_opl_init(fmk_replayer_t *rp)
     opl_write_r(rp, 0x03, 0x00);
     opl_write_r(rp, 0x04, 0x00);
     opl_write_r(rp, 0x08, 0x40);   /* NTS: note-select */
-    opl_write_r(rp, 0xBD, 0x00);   /* rhythm / AM-VIB depth off */
+    /* 0xBD: rhythm-mode/depth register.  FMKING (song-load @0xEADC) sets the
+       deep-vibrato (DVB=0x40) and deep-tremolo (DAM=0x80) bits from the FMK
+       global-flags byte: bit4 (0x10) -> DVB, bit3 (0x08) -> DAM.  E.g. SURROUND
+       has global bit4 set, so its capture holds 0xBD=0x40 for the whole song. */
+    {
+        uint8_t bd = 0x00;
+        if (rp->f->global & 0x10) bd |= 0x40; /* DVB deep vibrato */
+        if (rp->f->global & 0x08) bd |= 0x80; /* DAM deep tremolo */
+        opl_write_r(rp, 0xBD, bd);
+    }
 
     /* FMKING programs a default patch into every channel/operator at init,
        but ONLY across the first OPL bank (the 9 channels 0..8).  Its init
