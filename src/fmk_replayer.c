@@ -441,17 +441,19 @@ static void handle_row(fmk_replayer_t *rp)
                     /* Write the pitch but never set the 0xB0 key bit; the
                        envelope is not retriggered through the channel key. */
                     c->note_on = 0;
-                    c->vib_depth = 0; c->vib_phase = 0;
-                    c->trem_depth = 0; c->trem_phase = 0;
                     set_freq_key(rp, ci, 0);
                 } else {
                     c->note_on = 1;
-                    /* A new note stops any running vibrato/tremolo LFO and
-                       resets its phase.  If this row also carries an H/R
-                       command it will re-arm the depth (handle_effect runs
-                       after the note below), so the LFO restarts from phase 0. */
-                    c->vib_depth = 0; c->vib_phase = 0;
-                    c->trem_depth = 0; c->trem_phase = 0;
+                    /* NOTE: vibrato/tremolo LFO state (depth, speed, phase) is
+                       NOT touched by a new note.  Reverse-engineered from
+                       FMKING's row processor (0x463D), which copies note/
+                       instrument/volume/cmd fields per channel but never
+                       writes the LFO phase/depth fields; those are only
+                       written from inside the Hxy/Rxy dispatch case (0x33CF /
+                       0x415F).  Confirmed empirically against carpet.dro
+                       (pattern 6, OPL ch 7): the vibrato sine continues
+                       smoothly THROUGH note changes as long as H00 keeps
+                       being specified, with no reset/restart at the note. */
                     /* FMKING keys the channel OFF before every note-on so the
                        OPL envelope generator retriggers from attack.  Without
                        this, a percussive patch (EGT off / sustain-level 15)
@@ -487,43 +489,18 @@ static void handle_tick_effects(fmk_replayer_t *rp)
         fmk_chan_t *c = &rp->ch[ci];
         if (!c->active) continue;
 
-        /* Vibrato and tremolo run their sine LFO on every tick for as long as
-           the depth is armed — INDEPENDENT of the current row's command.  A
-           held note keeps wobbling on rows that carry no H/R command; the LFO
-           is only silenced by a new note-on or a zero-depth re-arm.  This
-           matches FMKING (verified in carpet.dro: ch6 keeps vibrating through
-           pat5 with no H command). */
-        if (c->vib_depth) {
-            /* FMKING computes the offset from the CURRENT phase, writes the
-               fnum, and only THEN advances the phase.  Advancing
-               first would run the LFO a tick ahead of the real player. */
-            int off = lfo_value(c->vib_phase, 16 - (int)c->vib_depth);
-            int f = (int)c->cur_fnum + off;
-            if (f < 0) f = 0;
-            if (f > 0x3FF) f = 0x3FF;
-            write_freq(rp, ci, (uint16_t)f, c->cur_block, c->note_on);
-            c->vib_phase = (uint8_t)(c->vib_phase +
-                g_speedtab[c->vib_speed <= 16 ? c->vib_speed : 16]); /* wraps mod 256 */
-        }
-        if (c->trem_depth) {
-            int delta = lfo_value(c->trem_phase, 17 - (int)c->trem_depth);
-            int att = (int)vol_to_att(c->cur_vol) + delta; /* FMKING: base_att + offset */
-            if (att < 0) att = 0;
-            if (att > 63) att = 63;
-            uint8_t op = 1;
-            uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
-            write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | (att & 0x3F)));
-            c->trem_phase = (uint8_t)(c->trem_phase +
-                g_speedtab[c->trem_speed <= 16 ? c->trem_speed : 16]);
-        }
-
+        /* Vibrato/tremolo (cases 8/18) are dispatched through handle_effect
+           below, exactly like every other running effect: FMKING's per-tick
+           channel loop calls its single effect dispatcher (sub_25F4) keyed
+           on whatever command is CURRENTLY active for the channel, and the
+           Hxy/Rxy handlers step the LFO only when they are the one being
+           dispatched that tick.  A row with no H/R command (cur_cmd == 0 or
+           a different command) does NOT step or re-write the LFO -- the
+           frequency/attenuation simply stays at its last written value. */
         uint8_t cmd = c->cur_cmd;
         if (cmd == 0) continue;
 
         switch (cmd) {
-        case 8:  /* vibrato: LFO already advanced above */
-        case 18: /* tremolo: LFO already advanced above */
-            break;
         case 10: { /* Jxy arpeggio: cycle base / +x / +y semitones per tick */
             if (!c->arp_on) break;
             int sel = rp->tick % 3;
@@ -637,11 +614,18 @@ void fmk_replayer_opl_init(fmk_replayer_t *rp)
        state, exactly as the DRO captures show.  Programming all 18 channels
        here wrongly stamped the default patch onto those idle upper voices.
        Idle bank-0 channels retain these values; the observed defaults are
-       20h=0x01, 40h=0x10, 60h=0xF0, 80h=0x77, E0h=0x01, C0h=0x01. */
+       20h=0x01, 40h=0x10 (modulator) / 0x00 (carrier), 60h=0xF0, 80h=0x77,
+       E0h=0x01, C0h=0x01.  The carrier's TL genuinely differs from the
+       modulator's: code.asm's second loop (@0x2547) pushes 0x10 for the
+       mod-TL write (+0x40) but 0x00 for the car-TL write (+0x43) -- confirmed
+       against surround.dro, whose idle voice 7 (never given a note) holds
+       reg 0x50 (mod TL, ch6)=0x10 but reg 0x53 (car TL, ch6)=0x00 for the
+       entire song. */
     for (int ch = 0; ch < 9; ch++) {
         for (int slot = 0; slot <= 3; slot += 3) {
+            uint8_t mod_tl = (slot == 0) ? 0x10 : 0x00;
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x20, 0x01);
-            write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x40, 0x10);
+            write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x40, mod_tl);
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x60, 0xF0);
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0x80, 0x77);
             write_op_reg_ch(rp, (uint8_t)ch, (uint8_t)slot, 0xE0, 0x01);
@@ -802,10 +786,24 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
         }
         break;
     case 8: /* Hxy vibrato: x (high nibble) = speed, y (low nibble) = depth.
-               info==0 (H00) continues the previous vibrato unchanged. */
+               info==0 (H00) continues the previous vibrato unchanged.
+               FMKING's Hxy handler (0x33CF) always re-evaluates the LFO on
+               every tick it is dispatched, regardless of rowtick: it reads
+               the CURRENT phase, writes the modulated fnum, and only THEN
+               advances the phase (advancing first would run the LFO a tick
+               ahead of the real player). */
         if (info) {
             c->vib_speed = info >> 4;
             c->vib_depth = info & 0x0F;
+        }
+        if (c->vib_depth) {
+            int off = lfo_value(c->vib_phase, 16 - (int)c->vib_depth);
+            int f = (int)c->cur_fnum + off;
+            if (f < 0) f = 0;
+            if (f > 0x3FF) f = 0x3FF;
+            write_freq(rp, ci, (uint16_t)f, c->cur_block, c->note_on);
+            c->vib_phase = (uint8_t)(c->vib_phase +
+                g_speedtab[c->vib_speed <= 16 ? c->vib_speed : 16]); /* wraps mod 256 */
         }
         break;
     case 9: /* Ixx retrig */
@@ -863,10 +861,22 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
         }
         break;
     case 18: /* Rxx tremolo: x (high nibble) = speed, y (low nibble) = depth.
-                R00 continues the previous tremolo unchanged. */
+                R00 continues the previous tremolo unchanged.  Same
+                current-phase-then-advance stepping as vibrato (0x415F). */
         if (info) {
             c->trem_speed = info >> 4;
             c->trem_depth = info & 0x0F;
+        }
+        if (c->trem_depth) {
+            int delta = lfo_value(c->trem_phase, 17 - (int)c->trem_depth);
+            int att = (int)vol_to_att(c->cur_vol) + delta; /* FMKING: base_att + offset */
+            if (att < 0) att = 0;
+            if (att > 63) att = 63;
+            uint8_t op = 1;
+            uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
+            write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | (att & 0x3F)));
+            c->trem_phase = (uint8_t)(c->trem_phase +
+                g_speedtab[c->trem_speed <= 16 ? c->trem_speed : 16]);
         }
         break;
     case 19: /* S0x stereo control */
@@ -880,20 +890,26 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             }
         }
         break;
-    case 20: /* Txx modulator volume */
+    case 20: /* Txx modulator volume.  Unlike the pattern volume column (which
+                is already an OPL-style attenuation, 0=loud..63=silent), Txx/Uxx
+                take a true volume 0..63 (63=loud), so it must be inverted to
+                attenuation.  Confirmed against surround.dro: T19 (info=25)
+                settles OPL reg 0x50 at 38 = 63-25. */
         c->mod_vol = info;
         {
             uint8_t op = 0;
-            uint8_t att = vol_to_att(info);
+            uint8_t att = (uint8_t)(63 - vol_to_att(info));
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | att));
         }
         break;
-    case 21: /* Uxx carrier volume */
+    case 21: /* Uxx carrier volume (see case 20: inverted volume, not attenuation).
+                Confirmed against surround.dro: U2E (info=46) settles reg 0x53
+                at 17 = 63-46. */
         c->car_vol = info;
         {
             uint8_t op = 1;
-            uint8_t att = vol_to_att(info);
+            uint8_t att = (uint8_t)(63 - vol_to_att(info));
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
             write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | att));
         }
