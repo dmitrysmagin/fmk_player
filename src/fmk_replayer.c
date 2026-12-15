@@ -234,6 +234,29 @@ static void apply_instrument(fmk_replayer_t *rp, int ci, uint8_t inst_idx)
     memcpy(c->inst_regs, ins->regs, 11);
 }
 
+/* FMKING does not slide an F-Number inside a fixed block.  It keeps the live
+   pitch as an F-Number confined to the window [0x156, 0x2AC] (note 0x2AC is
+   exactly 2*0x156, one octave wide) plus the octave nibble of the channel's
+   note byte.  When a slide pushes the F-Number out of that window it wraps by
+   a CONSTANT +/-0x156 and steps the octave by one, which turns (block, fnum)
+   into a pseudo-linear pitch coordinate and makes the slide rate independent
+   of octave.
+   This is deliberately NOT a halve/double rescale and NOT a reload from the
+   note table: a x2 rescale would give a different result whenever a step
+   carries the F-Number well past the boundary, so it must be reproduced as
+   written.  (code.asm: Exx 0x2AB5-0x2BA6, Fxx 0x2CF2-0x2DE2, Gxx 0x30B2-0x3357) */
+#define FMK_FNUM_LO 0x156
+#define FMK_FNUM_HI 0x2AC
+
+/* Step the channel's octave, keeping the note byte's octave nibble in sync.
+   FMKING rewrites only that nibble and leaves the semitone nibble stale, which
+   a later Gxx direction test then reads -- so mirror it exactly. */
+static void slide_set_block(fmk_chan_t *c, int block)
+{
+    c->cur_block = (uint8_t)(block & 0x07);
+    c->cur_note  = (uint8_t)((c->cur_note & 0x0F) | ((block & 0x07) << 4));
+}
+
 /* write A0/B0 for a channel from an explicit fnum/block (does not touch the
    channel's stored base note, so LFO effects can modulate transiently). */
 static void write_freq(fmk_replayer_t *rp, int ci, uint16_t fnum, uint8_t block, uint8_t keyon)
@@ -389,6 +412,13 @@ static void handle_row(fmk_replayer_t *rp)
         c->is_4op_main = is4op_main;
         c->active = 1;
 
+        /* A row carrying a note or an instrument restarts the Jxy arpeggio
+           cycle (code.asm 0x4981, 0x51E2, 0x52F7); a row with only a bare
+           J00 does not, so the cycle runs on across the row boundary. */
+        if (((cl->flags & 0x02) && cl->instr < 0xFD) ||
+            ((cl->flags & 0x01) && cl->note < 0xFD))
+            c->arp_count = 0;
+
         int instr_applied = 0;
         if (cl->flags & 0x02) { /* instrument */
             c->cur_instr = cl->instr;
@@ -401,6 +431,14 @@ static void handle_row(fmk_replayer_t *rp)
                 c->note_on = 0;
                 /* FMKING writes B0 = 0x1C (key-off) on a cut note */
                 write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
+            } else if ((cl->flags & 0x08) && cl->cmd == 7 &&
+                       cl->note >= 1 && cl->note <= 253) {
+                /* Tone portamento: the note is a slide TARGET, not a new note.
+                   FMKING's row processor explicitly skips the whole note setup
+                   when the row's command is 7 (code.asm 0x4E62), leaving the
+                   live pitch and key state alone; the Gxx handler picks the
+                   note up from here and slides towards it. */
+                c->port_pending = cl->note;
             } else if (cl->note >= 1 && cl->note <= 253) {
                 /* Command 22 = 'V' is NOT a legato/tie.  FMKING's effect
                    dispatcher has no case for command 22, so it does nothing
@@ -477,8 +515,29 @@ static void handle_row(fmk_replayer_t *rp)
                the remaining ticks of this row (vibrato, tremolo, arpeggio,
                running slides, portamento, retrig). */
             c->cur_cmd = cl->cmd;
-            c->cur_info = cl->infobyte;
-            handle_effect(rp, ci, cl->cmd, cl->infobyte, 1);
+            /* Effect memory, for Gxx and Jxy only.
+               FMKING overwrites its stored info byte only when the row's byte
+               is non-zero (code.asm 0x48FF-0x4928, 0x4F56-0x4F7F), so a "G00"
+               carries on sliding at the previous speed instead of meaning
+               "speed zero".  That matters a lot: SURROUND is 100/147 G00 and
+               WHOWON 420/480 J00, and without memory those portamentos and
+               arpeggios freeze part-way (verified against surround.dro, where
+               a slide stalled at fnum 560 instead of reaching its target 547).
+
+               The memory is NOT universal, despite the stored byte living in
+               one shared slot.  mouse.dro settles Dxx's carrier TL while an
+               inherited info byte keeps sliding it (bank1 0x41/0x44 go from
+               ~350 to ~8700 mismatching frames), so a D00 really is "no
+               slide".  Vibrato and tremolo keep their own depth/speed latch
+               inside cases 8 and 18.  Only the two commands with direct
+               capture evidence take the memory here. */
+            uint8_t einfo = cl->infobyte;
+            if (cl->cmd == 7 || cl->cmd == 10) {
+                if (einfo) c->eff_mem[cl->cmd] = einfo;
+                else       einfo = c->eff_mem[cl->cmd];
+            }
+            c->cur_info = einfo;
+            handle_effect(rp, ci, cl->cmd, einfo, 1);
         }
     }
 }
@@ -501,15 +560,6 @@ static void handle_tick_effects(fmk_replayer_t *rp)
         if (cmd == 0) continue;
 
         switch (cmd) {
-        case 10: { /* Jxy arpeggio: cycle base / +x / +y semitones per tick */
-            if (!c->arp_on) break;
-            int sel = rp->tick % 3;
-            int add = (sel == 0) ? 0 : (sel == 1 ? c->arp_x : c->arp_y);
-            uint16_t fn; uint8_t bl;
-            note_add_fb(c->cur_note, add, &fn, &bl);
-            write_freq(rp, ci, fn, bl, c->note_on);
-            break;
-        }
         default:
             /* running volume/pitch slides, portamento, retrig */
             handle_effect(rp, ci, cmd, c->cur_info, 0);
@@ -748,43 +798,118 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
         }
         break;
     }
-    case 5: /* Exx note slide down */
-        c->note_slide_dir = 0;
-        c->note_slide_speed = info;
-        if ((info & 0x0F) == 0x0F) { /* EFx fine down */
-            if (rowtick) { c->cur_fnum = (uint16_t)(c->cur_fnum - (info >> 4)); set_freq_key(rp, ci, c->note_on); }
-        } else if (info) {
-            c->note_slide_acc = (uint16_t)(c->note_slide_acc + info);
-            if (c->note_slide_acc >= 50) { /* ~ per second scaling */
-                c->cur_fnum = (uint16_t)(c->cur_fnum - (c->note_slide_acc / 50));
-                c->note_slide_acc %= 50;
-                set_freq_key(rp, ci, c->note_on);
+    case 5: { /* Exx note slide down.
+                 The step is the WHOLE info byte, applied on every tick of the
+                 row INCLUDING the row tick.  Only the EFx form -- high nibble
+                 == F, not low -- is a fine slide: it steps by the low nibble
+                 once per row.  (code.asm 0x29F7-0x2AB1) */
+        int step;
+        if ((info & 0xF0) == 0xF0) {
+            if (!rowtick) break;
+            step = info & 0x0F;
+        } else {
+            step = info;
+        }
+        int fnum = (int)c->cur_fnum - step;
+        if (fnum < FMK_FNUM_LO) {               /* borrow into the octave */
+            int delta = FMK_FNUM_LO - fnum;
+            if (c->cur_block > 0) {
+                fnum = FMK_FNUM_HI - delta;
+                slide_set_block(c, c->cur_block - 1);
+            } else {
+                fnum = FMK_FNUM_LO;             /* floor at octave 0 */
             }
         }
+        c->cur_fnum = (uint16_t)fnum;
+        write_freq(rp, ci, c->cur_fnum, c->cur_block, c->note_on);
         break;
-    case 6: /* Fxx note slide up */
-        c->note_slide_dir = 1;
-        c->note_slide_speed = info;
-        if ((info & 0x0F) == 0x0F) { /* FFx fine up */
-            if (rowtick) { c->cur_fnum = (uint16_t)(c->cur_fnum + (info >> 4)); set_freq_key(rp, ci, c->note_on); }
-        } else if (info) {
-            c->note_slide_acc = (uint16_t)(c->note_slide_acc + info);
-            if (c->note_slide_acc >= 50) {
-                c->cur_fnum = (uint16_t)(c->cur_fnum + (c->note_slide_acc / 50));
-                c->note_slide_acc %= 50;
-                set_freq_key(rp, ci, c->note_on);
+    }
+    case 6: { /* Fxx note slide up -- mirror of Exx.  (code.asm 0x2C34-0x2DE2) */
+        int step;
+        if ((info & 0xF0) == 0xF0) {
+            if (!rowtick) break;
+            step = info & 0x0F;
+        } else {
+            step = info;
+        }
+        int fnum = (int)c->cur_fnum + step;
+        if (fnum > FMK_FNUM_HI) {               /* carry into the octave */
+            int delta = fnum - FMK_FNUM_HI;
+            if (c->cur_block < 7) {
+                fnum = FMK_FNUM_LO + delta;
+                slide_set_block(c, c->cur_block + 1);
+            } else {
+                fnum = FMK_FNUM_HI;             /* ceiling at octave 7 */
             }
         }
+        c->cur_fnum = (uint16_t)fnum;
+        write_freq(rp, ci, c->cur_fnum, c->cur_block, c->note_on);
         break;
-    case 7: /* Gxx tone portamento */
-        c->port_speed = info;
-        if (info && c->port_target) {
-            int diff = c->port_target - (int)c->cur_fnum;
-            int step = (diff > 0) ? info : -info;
-            c->cur_fnum = (uint16_t)(c->cur_fnum + step);
-            set_freq_key(rp, ci, c->note_on);
+    }
+    case 7: { /* Gxx tone portamento.  (code.asm 0x2E7C-0x33C7)
+                 Runs on every tick; the row's note is a slide TARGET and never
+                 retriggers the voice (handle_row defers it to port_pending). */
+        if (c->port_pending && c->port_pending < 0xF0) {
+            uint8_t n = c->port_pending;
+            uint16_t fn; uint8_t bl;
+            note_to_fb(n, &fn, &bl);
+            c->port_target = fn;
+            c->port_target_note = n;
+            /* Direction is latched here by comparing NOTE BYTES (unsigned),
+               not by a signed difference of frequencies re-evaluated per
+               tick; equal notes count as "down". */
+            unsigned cur_oct = (unsigned)(c->cur_note & 0xF0) >> 4;
+            unsigned tgt_oct = (unsigned)(n & 0xF0) >> 4;
+            if (tgt_oct < cur_oct)      c->port_dir = 0;
+            else if (tgt_oct > cur_oct) c->port_dir = 1;
+            else c->port_dir = ((n & 0x0F) > (c->cur_note & 0x0F)) ? 1 : 0;
+            c->port_pending = 0;
         }
+
+        int fnum = (int)c->cur_fnum;
+        if (c->port_dir) {                      /* ---- sliding up ---- */
+            fnum += info;
+            if (fnum >= (int)c->port_target) {
+                /* Snap to the target only once the octave matches; until then
+                   the F-Number is deliberately allowed past it so the wrap
+                   below can carry the octave. */
+                if ((c->cur_note & 0xF0) == (c->port_target_note & 0xF0))
+                    fnum = (int)c->port_target;
+                if (fnum > FMK_FNUM_HI) {
+                    int excess = fnum - FMK_FNUM_HI;
+                    if (c->cur_block < 7) {
+                        fnum = FMK_FNUM_LO + excess;
+                        slide_set_block(c, c->cur_block + 1);
+                    } else {
+                        fnum = FMK_FNUM_HI;
+                    }
+                }
+            }
+        } else {                                /* ---- sliding down ---- */
+            /* Asymmetry in the original: a 0xFx info freezes a downward
+               portamento but not an upward one. */
+            if ((info & 0xF0) != 0xF0)
+                fnum -= info;
+            if (fnum <= (int)c->port_target &&
+                (c->cur_note & 0xF0) == (c->port_target_note & 0xF0))
+                fnum = (int)c->port_target;
+            if (fnum < FMK_FNUM_LO) {
+                int deficit = FMK_FNUM_LO - fnum;
+                if (c->cur_block > 0) {
+                    fnum = FMK_FNUM_HI - deficit;
+                    slide_set_block(c, c->cur_block - 1);
+                } else {
+                    fnum = FMK_FNUM_LO;
+                }
+            }
+        }
+        c->cur_fnum = (uint16_t)fnum;
+        /* FMKING ORs in the key-on bit unconditionally here (0x33B4), unlike
+           Exx/Fxx which preserve the stored key state.  OPL only retriggers on
+           a 0->1 edge, so a sounding note is not restarted. */
+        write_freq(rp, ci, c->cur_fnum, c->cur_block, 1);
         break;
+    }
     case 8: /* Hxy vibrato: x (high nibble) = speed, y (low nibble) = depth.
                info==0 (H00) continues the previous vibrato unchanged.
                FMKING's Hxy handler (0x33CF) always re-evaluates the LFO on
@@ -813,10 +938,30 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             set_freq_key(rp, ci, 1);
         }
         break;
-    case 10: /* Jxy arpeggio */
+    case 10: /* Jxy arpeggio.  (code.asm 0x3660-0x37C1)
+                FMKING keeps a persistent per-channel step counter and
+                increments it BEFORE using it, so a freshly-keyed row plays
+                +x on its very first tick, then +y, then the base note -- it
+                does not start from the base.  Verified directly in mouse.dro
+                (pattern 1 row 2, J37): the note-on writes the base pitch
+                A0=0x59/B0=0x39 and it is immediately overwritten by A0=0x9A
+                (+3) in the SAME tick, then 0x205 (+7), then back to base.
+                The counter is reset only by a row carrying a note or an
+                instrument, so J00 continuation rows keep the cycle running
+                across the row boundary rather than restarting it. */
         c->arp_on = 1;
         c->arp_x = info >> 4;
         c->arp_y = info & 0x0F;
+        c->arp_count = (uint8_t)(c->arp_count >= 2 ? 0 : c->arp_count + 1);
+        {
+            int add = (c->arp_count == 0) ? 0
+                    : (c->arp_count == 1 ? c->arp_x : c->arp_y);
+            uint16_t fn; uint8_t bl;
+            note_add_fb(c->cur_note, add, &fn, &bl);
+            /* Key-on is forced (0x37B2) and there is no key-off first, so
+               arpeggio never retriggers the envelope. */
+            write_freq(rp, ci, fn, bl, 1);
+        }
         break;
     case 3: /* Cxy carrier param */
         {

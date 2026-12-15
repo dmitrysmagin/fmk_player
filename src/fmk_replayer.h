@@ -38,6 +38,7 @@ typedef struct {
     uint8_t  vol_set;    /* volume has been explicitly set */
     uint8_t  cur_cmd;
     uint8_t  cur_info;
+    uint8_t  eff_mem[24]; /* last non-zero info byte, per command ("xx00" memory) */
     uint8_t  note_on;
     uint8_t  cut;        /* cut-sound requested */
 
@@ -47,13 +48,15 @@ typedef struct {
     uint8_t  trem_speed, trem_depth, trem_phase;
     uint8_t  arp_x, arp_y;
     uint8_t  arp_on;
-    uint8_t  port_speed; /* Gxx */
-    int16_t  port_target;/* target fnum */
+    uint8_t  arp_count;  /* persistent Jxy step counter (0 base, 1 +x, 2 +y) */
+    /* Gxx tone portamento.  FMKING latches the target ONCE, when the row's
+       note arrives, and keeps a fixed slide direction from then on (it does
+       not re-derive the direction from the live frequency each tick). */
+    uint16_t port_target;      /* target F-Number */
+    uint8_t  port_target_note; /* target note byte; its octave nibble gates the clamp */
+    uint8_t  port_dir;         /* latched: 0 = sliding down, 1 = up */
+    uint8_t  port_pending;     /* row note awaiting latch (0 = none) */
     uint8_t  retrig_speed;
-    uint8_t  note_slide_dir; /* 0 down,1 up */
-    uint8_t  note_slide_speed;
-    uint8_t  note_slide_fine;
-    uint16_t note_slide_acc;
     uint8_t  mod_vol, car_vol; /* Txx / Uxx overrides */
     uint8_t  wave_sel;   /* N0x */
     uint8_t  mod_params[8]; /* Mxy x=1..8 cached */

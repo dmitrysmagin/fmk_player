@@ -9,14 +9,38 @@ static uint32_t rd32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* Copy one fixed-width, space-padded text field (song name / composer) out of
+   the header.  Two things need care here:
+
+   - The field may contain spaces, so the whole field is copied and only the
+     TRAILING padding trimmed.  (This used to stop at the first space, which
+     silently truncated every multi-word field: "Sami Wilenius       1998"
+     came out as just "Sami".)
+
+   - Not every FMK actually holds text here.  Some files in the wild carry
+     binary leftovers in the name/composer fields -- "cruisin' mah '95
+     pimpmobile.fmk" stores what look like two track->OPL-channel tables
+     across bytes 4..59.  Copying that out verbatim puts control characters,
+     CR and LF among them, straight into the caller's output and mangles the
+     display.  FMKING pads these fields with spaces and a genuine name never
+     contains a control byte, so a field containing one is not text at all:
+     report it as empty rather than passing the bytes on. */
 static void cpy_name(char *dst, const uint8_t *src, int n)
 {
-    int i;
-    for (i = 0; i < n && src[i] && src[i] != ' '; i++)
-        dst[i] = (char)src[i];
-    /* keep trailing spaces trimmed but preserve internal; simple trim */
-    while (i > 0 && src[i - 1] == ' ') i--;
-    dst[i] = '\0';
+    int i, len;
+
+    for (i = 0; i < n; i++) {
+        uint8_t ch = src[i];
+        if (ch == 0) break;                      /* NUL-terminated variant */
+        if (ch < 0x20 || ch == 0x7F) {           /* not a text field */
+            dst[0] = '\0';
+            return;
+        }
+        dst[i] = (char)ch;
+    }
+    len = i;
+    while (len > 0 && dst[len - 1] == ' ') len--;
+    dst[len] = '\0';
 }
 
 int fmk_load(const char *filename, fmk_file_t *fmk)
