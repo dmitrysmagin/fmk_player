@@ -79,6 +79,9 @@ typedef struct {
     uint8_t  pos_order;   /* index into order list */
     uint8_t  cur_pattern; /* pattern number */
     uint8_t  row;         /* 0..63 */
+    uint8_t  jump_pending;/* Bxx/Pxx scheduled for the end of the current row */
+    uint8_t  jump_order;
+    uint8_t  jump_row;
     uint8_t  tick;        /* 0..speed-1 */
     uint8_t  speed;       /* ticks per row */
     uint8_t  base_speed;

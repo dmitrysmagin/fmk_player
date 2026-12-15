@@ -532,11 +532,8 @@ static void handle_row(fmk_replayer_t *rp)
                inside cases 8 and 18.  Only the two commands with direct
                capture evidence take the memory here. */
             uint8_t einfo = cl->infobyte;
-            if (cl->cmd == 7 || cl->cmd == 10) {
-                if (einfo) c->eff_mem[cl->cmd] = einfo;
-                else       einfo = c->eff_mem[cl->cmd];
-            }
-            c->cur_info = einfo;
+            if (einfo) c->cur_info = einfo;
+            einfo = c->cur_info;
             handle_effect(rp, ci, cl->cmd, einfo, 1);
         }
     }
@@ -706,22 +703,34 @@ void fmk_replayer_opl_init(fmk_replayer_t *rp)
     }
 }
 
-static void next_row(fmk_replayer_t *rp)
+/* Advance to the next row POSITION only.  This deliberately does not load or
+   process the row.  FMKING runs its row routine exactly once per row, from the
+   tick loop when the ticks-per-row counter expires; processing the row here as
+   well as from the tick == 0 branch below handled every row TWICE, retriggering
+   each note and giving every effect an extra dispatch per row.  That made
+   slides run a whole extra step per row -- a third too fast at speed 3, which
+   is why cruisin.fmk drifted badly out of tune -- and skewed arpeggio phase. */
+static void advance_row(fmk_replayer_t *rp)
 {
+    if (rp->jump_pending) {
+        rp->jump_pending = 0;
+        rp->pos_order = rp->jump_order;
+        rp->row = rp->jump_row;
+        if (rp->pos_order >= rp->f->order_len ||
+            rp->f->order[rp->pos_order] == 0) { rp->song_end = 1; return; }
+        rp->cur_pattern = rp->f->order[rp->pos_order];
+        decompress_pattern(rp, rp->cur_pattern);
+        return;
+    }
     rp->row++;
     if (rp->row >= FMK_MAX_ROWS) {
         rp->row = 0;
         rp->pos_order++;
         if (rp->pos_order >= rp->f->order_len ||
-            rp->f->order[rp->pos_order] == 0) {
-            rp->song_end = 1;
-            return;
-        }
+            rp->f->order[rp->pos_order] == 0) { rp->song_end = 1; return; }
         rp->cur_pattern = rp->f->order[rp->pos_order];
         decompress_pattern(rp, rp->cur_pattern);
     }
-    load_row_cells(rp);
-    handle_row(rp);
 }
 
 int fmk_replayer_tick(fmk_replayer_t *rp)
@@ -736,7 +745,7 @@ int fmk_replayer_tick(fmk_replayer_t *rp)
     rp->tick++;
     if (rp->tick >= rp->speed) {
         rp->tick = 0;
-        next_row(rp);
+        advance_row(rp);
     }
     rp->frame++;
     return 1;
@@ -751,26 +760,21 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
     case 1: /* Axx set speed */
         if (info) rp->speed = info;
         break;
-    case 2: /* Bxx jump to order */
+    case 2: /* Bxx jump to order.  Scheduled rather than immediate: the jump
+               takes effect once the current row's ticks run out, and the target
+               row is then processed exactly once by the tick loop. */
         if (rowtick && info < rp->f->order_len) {
-            rp->pos_order = info;
-            rp->cur_pattern = rp->f->order[info];
-            rp->row = 0; rp->tick = 0;
-            decompress_pattern(rp, rp->cur_pattern);
-            load_row_cells(rp);
-            handle_row(rp);
+            rp->jump_pending = 1;
+            rp->jump_order = info;
+            rp->jump_row = 0;
         }
         break;
-    case 16: /* Pxx break to row xx */
+    case 16: /* Pxx break to row xx: advance to the next entry in the order and
+                start at row xx.  Scheduled for the end of the row (see Bxx). */
         if (rowtick) {
-            rp->row = info & 0x3F;
-            rp->tick = 0;
-            rp->pos_order++;
-            if (rp->pos_order >= rp->f->order_len) { rp->song_end = 1; break; }
-            rp->cur_pattern = rp->f->order[rp->pos_order];
-            decompress_pattern(rp, rp->cur_pattern);
-            load_row_cells(rp);
-            handle_row(rp);
+            rp->jump_pending = 1;
+            rp->jump_order = (uint8_t)(rp->pos_order + 1);
+            rp->jump_row = info & 0x3F;
         }
         break;
     case 4: /* Dxx volume slides.  Dxy: x=up, y=down.  DFx/DxF = fine (once).
