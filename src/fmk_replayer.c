@@ -190,6 +190,8 @@ static void write_chan_reg(fmk_replayer_t *rp, uint8_t opl_ch, uint8_t base, uin
 
 /* load an instrument into a channel's OPL operators.
    inst_idx is 1-based (1..num_instrs), as stored in FMK pattern data. */
+static void apply_volume(fmk_replayer_t *rp, int ci);
+
 static void apply_instrument(fmk_replayer_t *rp, int ci, uint8_t inst_idx)
 {
     fmk_chan_t *c = &rp->ch[ci];
@@ -232,6 +234,7 @@ static void apply_instrument(fmk_replayer_t *rp, int ci, uint8_t inst_idx)
     }
 
     memcpy(c->inst_regs, ins->regs, 11);
+
 }
 
 /* FMKING does not slide an F-Number inside a fixed block.  It keeps the live
@@ -394,15 +397,14 @@ static void handle_row(fmk_replayer_t *rp)
        NOT cleared here: FMKING keeps a sine LFO running across subsequent rows
        until a new note (or a zero-depth re-arm) stops it — a held note keeps
        wobbling even on rows that carry no H/R command (verified in carpet.dro). */
-    for (int i = 0; i < FMK_MAX_CH; i++) {
-        rp->ch[i].cur_cmd = 0;
+    for (int i = 0; i < FMK_MAX_CH; i++)
         rp->ch[i].arp_on = 0;
-    }
 
     for (int t = 0; t < FMK_MAX_CH; t++) {
         fmk_cell_t *cl = &rp->cells[t];
-        if (!(cl->flags & 0x0F)) continue;
-
+        /* NB: a cell with no fields at all is deliberately NOT skipped here.
+           An empty command column is what triggers the pitch restore below, so
+           every mapped track has to be visited. */
         uint8_t opl_ch, is4op, is4op_main;
         if (!track_to_chan(f, t, &opl_ch, &is4op, &is4op_main)) continue;
         int ci = opl_ch; /* channel index == opl channel index */
@@ -412,25 +414,61 @@ static void handle_row(fmk_replayer_t *rp)
         c->is_4op_main = is4op_main;
         c->active = 1;
 
-        /* A row carrying a note or an instrument restarts the Jxy arpeggio
-           cycle (code.asm 0x4981, 0x51E2, 0x52F7); a row with only a bare
-           J00 does not, so the cycle runs on across the row boundary. */
-        if (((cl->flags & 0x02) && cl->instr < 0xFD) ||
-            ((cl->flags & 0x01) && cl->note < 0xFD))
+        /* A row restarts the Jxy arpeggio cycle only when it actually CHANGES
+           the instrument -- 0x4981 sits inside the instrument-reload block,
+           which 0x46BB enters only when the instrument differs from the one
+           already loaded -- or when it keys a note (0x51E2/0x52F7, on the
+           note-on path, which a Gxx row skips wholesale at 0x50C9).  A row
+           merely restating the same instrument, or carrying a note under a
+           tone portamento, leaves the cycle running, as does a bare J00. */
+        if (((cl->flags & 0x02) && cl->instr < 0xFD && cl->instr != c->cur_instr) ||
+            ((cl->flags & 0x01) && cl->note < 0xFD &&
+             !((cl->flags & 0x08) && cl->cmd == 7)))
             c->arp_count = 0;
+
+        /* A new note resets the vibrato phase (0x4E26).  That write happens
+           before the command==7 test at 0x4E62, so it applies even on a tone
+           portamento row; note-off (0xFE) and empty cells do not reach it. */
+        if ((cl->flags & 0x01) && cl->note < 0xF0)
+            c->vib_phase = 0;
 
         int instr_applied = 0;
         if (cl->flags & 0x02) { /* instrument */
             c->cur_instr = cl->instr;
             apply_instrument(rp, ci, cl->instr);
             instr_applied = 1;
+            /* FMKING's instrument-load block applies THIS ROW's volume column
+               to both operator levels as part of loading the patch, and
+               latches it as the channel's volume (code.asm 0x494E).  It uses
+               the row's column, not the channel's remembered value -- loading
+               a patch does not re-impose an old volume.  That distinction
+               matters: cruisin's bass (track 5) sets volume 63 once, and
+               re-imposing it on every later instrument load pinned the channel
+               at TL 63, i.e. silent, for the rest of the song. */
+            if ((cl->flags & 0x04) && cl->volume < 0x40) {
+                c->cur_vol = cl->volume;
+                c->vol_set = 1;
+                apply_volume(rp, ci);
+            }
         }
         if (cl->flags & 0x01) { /* note */
             if (cl->note == 254) {
+                /* Note-off (code.asm 0x52FF-0x537C).  FMKING does NOT write
+                   0x1C here -- that is the note-ON retrigger value, and using
+                   it for a note-off slams the block to 7 and zeroes the
+                   F-Number high bits, so the envelope's release tail sounds at
+                   a completely wrong pitch.  The original rebuilds B0 from the
+                   channel's CURRENT note and clears only the key-on bit,
+                   leaving the frequency where it was while the note releases.
+                   (The mask there really is 0xF0 rather than 0x70; harmless
+                   for the note range that actually occurs.) */
                 c->cut = 1;
                 c->note_on = 0;
-                /* FMKING writes B0 = 0x1C (key-off) on a cut note */
-                write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
+                uint16_t fn; uint8_t bl;
+                note_to_fb(c->cur_note, &fn, &bl);
+                uint8_t b0 = (uint8_t)(((fn >> 8) & 0x03) |
+                                       ((c->cur_note & 0xF0) >> 2));
+                write_chan_reg(rp, opl_ch, 0xB0, (uint8_t)(b0 & 0xDF));
             } else if ((cl->flags & 0x08) && cl->cmd == 7 &&
                        cl->note >= 1 && cl->note <= 253) {
                 /* Tone portamento: the note is a slide TARGET, not a new note.
@@ -500,41 +538,71 @@ static void handle_row(fmk_replayer_t *rp)
                     write_chan_reg(rp, opl_ch, 0xB0, 0x1C);
                     set_freq_key(rp, ci, 1);
                 }
-                /* restore any previously-set volume (instrument reset it) */
-                if (c->vol_set)
-                    apply_volume(rp, ci);
+                /* NB: no volume re-apply here.  The volume stage below owns
+                   the operator levels; FMKING's note-on does not touch them. */
             }
         }
-        if (cl->flags & 0x04) { /* volume */
-            c->cur_vol = cl->volume;
-            c->vol_set = 1;
-            apply_volume(rp, ci);
+        /* Volume column (code.asm 0x5381-0x56F2).  Three cases, and the stage
+           is sticky-skipped when the column repeats the remembered value
+           (0x53A3).  An ABSENT column is not "keep the old volume": FMKING's
+           row buffer holds 0xFF there, which restores the instrument's own
+           levels (0x55D2).  Treating absent as "re-apply the last value"
+           meant a single volume cell pinned the channel forever -- cruisin's
+           track 5 carries one value-63 cell, and the bass stayed at TL 63
+           (silent) for the rest of the song. */
+        {
+            uint8_t vcol = (cl->flags & 0x04) ? cl->volume : 0xFF;
+            if (vcol != c->cur_vol) {
+                if (vcol < 0x40) {              /* set volume */
+                    c->cur_vol = vcol;
+                    c->vol_set = 1;
+                    apply_volume(rp, ci);
+                }  /* MODEL-B probe: no restore branch */
+                /* 0x40..0xFE: ignored entirely */
+            }
         }
         if (cl->flags & 0x08) { /* command */
             /* remember the command so handle_tick_effects can continue it on
                the remaining ticks of this row (vibrato, tremolo, arpeggio,
                running slides, portamento, retrig). */
             c->cur_cmd = cl->cmd;
-            /* Effect memory, for Gxx and Jxy only.
-               FMKING overwrites its stored info byte only when the row's byte
-               is non-zero (code.asm 0x48FF-0x4928, 0x4F56-0x4F7F), so a "G00"
-               carries on sliding at the previous speed instead of meaning
-               "speed zero".  That matters a lot: SURROUND is 100/147 G00 and
-               WHOWON 420/480 J00, and without memory those portamentos and
-               arpeggios freeze part-way (verified against surround.dro, where
-               a slide stalled at fnum 560 instead of reaching its target 547).
-
-               The memory is NOT universal, despite the stored byte living in
-               one shared slot.  mouse.dro settles Dxx's carrier TL while an
-               inherited info byte keeps sliding it (bank1 0x41/0x44 go from
-               ~350 to ~8700 mismatching frames), so a D00 really is "no
-               slide".  Vibrato and tremolo keep their own depth/speed latch
-               inside cases 8 and 18.  Only the two commands with direct
-               capture evidence take the memory here. */
-            uint8_t einfo = cl->infobyte;
-            if (einfo) c->cur_info = einfo;
-            einfo = c->cur_info;
+            /* Effect memory.  FMKING keeps ONE info byte per channel, shared by
+               every command, and overwrites it only when the row's info byte is
+               non-zero (code.asm 0x4F56-0x4F7F; the instrument path at
+               0x48FF-0x4928 does the same).  So "xx00" reuses the last non-zero
+               info seen on this channel from ANY command -- the common case,
+               not a corner: SURROUND is 100/147 G00 and WHOWON 420/480 J00, and
+               without it slides and arpeggios freeze part-way.  A command
+               arriving with an explicit 00 also raises info_was_zero (0x4F92). */
+            c->cur_cmd = cl->cmd;
+            if (cl->infobyte) { c->cur_info = cl->infobyte; c->info_was_zero = 0; }
+            else                c->info_was_zero = 1;
+            uint8_t einfo = c->cur_info;
+            /* Bxx and Pxx read that flag and treat an explicit 00 as a real
+               zero instead of reusing the memory (0x268B, 0x3921).  Dxx is
+               listed here on capture evidence rather than from the
+               disassembly: letting a D00 inherit another command's info byte
+               makes the volume slide run away, while mouse.dro holds the
+               carrier TL steady (bank1 0x41/0x44 go from ~340 to ~8400
+               mismatching frames when it inherits).  Whatever mechanism FMKING
+               uses to avoid that is not pinned down yet. */
+            if (c->info_was_zero && (cl->cmd == 2 || cl->cmd == 16 || cl->cmd == 4))
+                einfo = 0;
             handle_effect(rp, ci, cl->cmd, einfo, 1);
+        } else if (c->effect_ran) {
+            /* Pitch restore (code.asm 0x4FA7-0x509A).  On the first row whose
+               command column is EMPTY, FMKING re-asserts the channel's live
+               F-Number and block on A0/B0, undoing the transient displacement
+               left by arpeggio or vibrato (neither writes the stored F-Number
+               back), then clears the live command.  Without this the pitch just
+               stays wherever the effect last put it, which is audibly wrong
+               after every arpeggio.  It does NOT fire when the row carries some
+               other command, and it preserves the key state rather than
+               retriggering. */
+            write_freq(rp, ci, c->cur_fnum, c->cur_block, c->note_on);
+            c->effect_ran = 0;
+            c->cur_cmd = 0;
+            c->info_was_zero = 0;
         }
     }
 }
@@ -756,6 +824,9 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
 {
     fmk_chan_t *c = &rp->ch[ci];
     (void)rowtick;
+    /* FMKING raises its "an effect ran on this channel" flag on dispatcher
+       entry (code.asm 0x260E); the row loader's pitch restore keys off it. */
+    c->effect_ran = 1;
     switch (cmd) {
     case 1: /* Axx set speed */
         if (info) rp->speed = info;
@@ -1009,23 +1080,32 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             write_op_reg(rp, c->opl_ch, op, 0xE0, (uint8_t)((cur & 0xF8) | c->wave_sel));
         }
         break;
-    case 18: /* Rxx tremolo: x (high nibble) = speed, y (low nibble) = depth.
-                R00 continues the previous tremolo unchanged.  Same
-                current-phase-then-advance stepping as vibrato (0x415F). */
+    case 18: /* Rxx tremolo (code.asm 0x4166-0x442F).  Three things here are
+                NOT the mirror of vibrato they look like:
+                  - the phase is advanced TWICE per tick (0x41F2 and 0x42DF:
+                    the jz at 0x42BC jumps INTO the second advance), so the
+                    effective LFO rate is 2x speedtab[speed];
+                  - the depth divisor is 49 - 3*depth, not 17 - depth.  The
+                    17-depth value is computed first and then thrown away,
+                    except at depth 15 where divisor 2 stands;
+                  - the offset is added to the PATCH's carrier level with the
+                    live KSL bits, (shadow & 0xC0) | (patch_TL & 0x3F), with no
+                    upper clamp, and the result is not written back to any
+                    shadow -- a later Dxx therefore discards it. */
         if (info) {
             c->trem_speed = info >> 4;
             c->trem_depth = info & 0x0F;
         }
         if (c->trem_depth) {
-            int delta = lfo_value(c->trem_phase, 17 - (int)c->trem_depth);
-            int att = (int)vol_to_att(c->cur_vol) + delta; /* FMKING: base_att + offset */
-            if (att < 0) att = 0;
-            if (att > 63) att = 63;
+            uint8_t inc = g_speedtab[c->trem_speed <= 16 ? c->trem_speed : 16];
+            c->trem_phase = (uint8_t)(c->trem_phase + inc);
+            c->trem_phase = (uint8_t)(c->trem_phase + inc);
+            int div = (c->trem_depth == 0x0F) ? 2 : (49 - 3 * (int)c->trem_depth);
+            int delta = lfo_value(c->trem_phase, div);
             uint8_t op = 1;
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
-            write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)((cur & 0xC0) | (att & 0x3F)));
-            c->trem_phase = (uint8_t)(c->trem_phase +
-                g_speedtab[c->trem_speed <= 16 ? c->trem_speed : 16]);
+            int val = (int)((cur & 0xC0) | (c->inst_regs[3] & 0x3F)) + delta;
+            write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)val);
         }
         break;
     case 19: /* S0x stereo control */

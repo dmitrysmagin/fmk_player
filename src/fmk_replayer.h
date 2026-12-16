@@ -38,7 +38,8 @@ typedef struct {
     uint8_t  vol_set;    /* volume has been explicitly set */
     uint8_t  cur_cmd;
     uint8_t  cur_info;
-    uint8_t  eff_mem[24]; /* last non-zero info byte, per command ("xx00" memory) */
+    uint8_t  info_was_zero;/* this row carried a command with an explicit 00 */
+    uint8_t  effect_ran;   /* an effect dispatched since the last pitch restore */
     uint8_t  note_on;
     uint8_t  cut;        /* cut-sound requested */
 
