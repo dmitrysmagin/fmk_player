@@ -579,13 +579,13 @@ static void handle_row(fmk_replayer_t *rp)
             else                c->info_was_zero = 1;
             uint8_t einfo = c->cur_info;
             /* Bxx and Pxx read that flag and treat an explicit 00 as a real
-               zero instead of reusing the memory (0x268B, 0x3921).  Dxx is
-               listed here on capture evidence rather than from the
-               disassembly: letting a D00 inherit another command's info byte
-               makes the volume slide run away, while mouse.dro holds the
-               carrier TL steady (bank1 0x41/0x44 go from ~340 to ~8400
-               mismatching frames when it inherits).  Whatever mechanism FMKING
-               uses to avoid that is not pinned down yet. */
+               zero instead of reusing the memory (0x268B, 0x3921).  Dxx needs
+               the same treatment for a different reason: its handler reads a
+               zero info byte as "reset the volume offset to 0", i.e. restore
+               the instrument's own level, so feeding it a previous command's
+               info makes the slide run away instead.  mouse.dro confirms it --
+               bank1 0x41/0x44 go from ~340 to ~8400 mismatching frames when
+               the memory is allowed through. */
             if (c->info_was_zero && (cl->cmd == 2 || cl->cmd == 16 || cl->cmd == 4))
                 einfo = 0;
             handle_effect(rp, ci, cl->cmd, einfo, 1);
@@ -804,6 +804,11 @@ static void advance_row(fmk_replayer_t *rp)
 int fmk_replayer_tick(fmk_replayer_t *rp)
 {
     if (rp->song_end) return 0;
+    /* The ISR keeps a free-running 5-tick divider ([0x439c] reload 5) and
+       raises [0x439e] on every fifth tick; volume slides are gated on it.  It
+       is NOT reset per row, so which ticks of a row slide depends on where the
+       row falls in the global tick sequence. */
+    rp->div5 = (uint8_t)(rp->frame % 5 == 0);
     if (rp->tick == 0) {
         load_row_cells(rp);
         handle_row(rp);
@@ -848,21 +853,33 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             rp->jump_row = info & 0x3F;
         }
         break;
-    case 4: /* Dxx volume slides.  Dxy: x=up, y=down.  DFx/DxF = fine (once).
-              cur_vol is OPL attenuation (0=loudest, 63=silent), so "up"
-              (louder) DECREASES it and "down" INCREASES it. */
+    case 4: /* Dxx volume slide (code.asm 0x26E9-0x29ED).  The value slid is an
+               attenuation offset added to the instrument's level, so "up"
+               (louder) DECREASES it.  Three details come straight from the
+               disassembly:
+                 - the two nibble results are combined with OR, not addition
+                   (0x283C), so a mixed Dxy is not "x up then y down";
+                 - the normal form only takes effect on the ISR's every-5th-
+                   tick flag (0x2858 reading [0x439e]), which is a FREE-RUNNING
+                   global divider, not a per-row tick count;
+                 - the fine forms bypass that gate and act once per row;
+                 - D00 resets the offset to zero, i.e. restores the
+                   instrument's own volume.  That is why the shared info-byte
+                   memory must not feed Dxx a previous command's value. */
     {
         c->vol_slide = info;
         int v = (int)c->cur_vol;
         int changed = 0;
-        if ((info & 0x0F) == 0x0F) {          /* DxF fine up by x */
+        if (info == 0) {                      /* D00: reset offset */
+            if (rowtick) { v = 0; changed = 1; }
+        } else if ((info & 0x0F) == 0x0F) {   /* DxF fine up by x */
             if (rowtick) { v -= (info >> 4); changed = 1; }
         } else if ((info & 0xF0) == 0xF0) {   /* DFy fine down by y */
             if (rowtick) { v += (info & 0x0F); changed = 1; }
-        } else if ((info & 0x0F) == 0x00) {   /* Dx0 up by x (every 5th tick) */
-            if (rp->tick % 5 == 0) { v -= (info >> 4); changed = 1; }
-        } else if ((info & 0xF0) == 0x00) {   /* D0y down by y (every 5th tick) */
-            if (rp->tick % 5 == 0) { v += (info & 0x0F); changed = 1; }
+        } else if (rp->div5) {                /* global every-5th-tick gate */
+            v -= (info >> 4);
+            v += (info & 0x0F);
+            changed = 1;
         }
         if (changed) {
             if (v < 0) v = 0;
@@ -1104,8 +1121,11 @@ static void handle_effect(fmk_replayer_t *rp, int ci, uint8_t cmd, uint8_t info,
             int delta = lfo_value(c->trem_phase, div);
             uint8_t op = 1;
             uint8_t cur = read_op_reg(rp, c->opl_ch, op, 0x40);
-            int val = (int)((cur & 0xC0) | (c->inst_regs[3] & 0x3F)) + delta;
-            write_op_reg(rp, c->opl_ch, op, 0x40, (uint8_t)val);
+            int att = (int)(c->inst_regs[3] & 0x3F) + delta;
+            if (att < 0)  att = 0;
+            if (att > 63) att = 63;
+            write_op_reg(rp, c->opl_ch, op, 0x40,
+                         (uint8_t)((cur & 0xC0) | att));
         }
         break;
     case 19: /* S0x stereo control */

@@ -90,6 +90,7 @@ typedef struct {
     uint8_t  stereo;
     uint8_t  rhythm;
 
+    uint8_t  div5;        /* ISR's every-5th-tick divider ([0x439c]/[0x439e]) */
     uint32_t frame;       /* total frames/ticks rendered */
     int      song_end;
 
