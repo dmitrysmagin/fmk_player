@@ -19,13 +19,7 @@ typedef struct {
 static void opl_write_cb(void *ctx, uint16_t reg, uint8_t val)
 {
     player_ctx_t *pc = (player_ctx_t *)ctx;
-    /* Buffered write (as DOSBox does): consecutive register writes are spaced
-       by OPL_WRITEBUF_DELAY samples, so a key-off immediately followed by a
-       key-on (which FMKING uses to retrigger a percussive voice within one
-       tick) is processed with an envelope step in between.  With an immediate
-       write the emulator never observes the intermediate key-off, so the
-       envelope generator never re-enters attack and percussive patches
-       (e.g. CARPET's "Bass 295", EG-type 0) decay to silence. */
+    /* Buffered writes so FMKING.EXE key-off/key-on retriggers attack. */
     OPL3_WriteRegBuffered(&pc->chip, reg, val);
 }
 
@@ -128,9 +122,9 @@ int main(int argc, char **argv)
         unsigned tail = 0;
         while (f < max_ticks) {
             if (!fmk_replayer_tick(&pc.rp)) {
-                /* song ended; play a short decay tail then stop */
+                /* decay tail */
             }
-            /* advance the OPL emulator to keep its phase in sync */
+            /* advance OPL */
             for (unsigned i = 0; i < samples_per_tick; i++) {
                 int16_t tmp[2];
                 OPL3_GenerateResampled(&pc.chip, tmp);

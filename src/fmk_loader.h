@@ -10,13 +10,13 @@
 #define FMK_MAX_ROWS     64
 #define FMK_NAME_LEN     28
 
-/* OPL operator count per instrument: 4 registers groups (20h..E0h) x 2 ops */
+/* 11 instrument register bytes */
 #define FMK_INST_REGS    11
 
 typedef struct {
-    uint8_t dosname[12];      /* 12 chars, not null-terminated necessarily */
-    uint8_t name[28];         /* instrument name (27 + pad) */
-    uint8_t regs[FMK_INST_REGS]; /* see FMKTECH.TXT instrument layout */
+    uint8_t dosname[12];      /* DOS name */
+    uint8_t name[28];         /* instrument name */
+    uint8_t regs[FMK_INST_REGS]; /* instrument register bytes */
     /* decoded convenience fields */
     uint8_t mam, cam;         /* 20h+, 23h+ */
     uint8_t mle, cle;         /* 40h+, 43h+ */

@@ -9,22 +9,7 @@ static uint32_t rd32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Copy one fixed-width, space-padded text field (song name / composer) out of
-   the header.  Two things need care here:
-
-   - The field may contain spaces, so the whole field is copied and only the
-     TRAILING padding trimmed.  (This used to stop at the first space, which
-     silently truncated every multi-word field: "Sami Wilenius       1998"
-     came out as just "Sami".)
-
-   - Not every FMK actually holds text here.  Some files in the wild carry
-     binary leftovers in the name/composer fields -- "cruisin' mah '95
-     pimpmobile.fmk" stores what look like two track->OPL-channel tables
-     across bytes 4..59.  Copying that out verbatim puts control characters,
-     CR and LF among them, straight into the caller's output and mangles the
-     display.  FMKING pads these fields with spaces and a genuine name never
-     contains a control byte, so a field containing one is not text at all:
-     report it as empty rather than passing the bytes on. */
+/* Copy a space-padded header field; binary fields become empty. */
 static void cpy_name(char *dst, const uint8_t *src, int n)
 {
     int i, len;
@@ -86,7 +71,7 @@ int fmk_load(const char *filename, fmk_file_t *fmk)
         fmk->num_tracks = 20;
     }
 
-    /* track pan: 5 bytes hold 4 tracks each (20 tracks total) */
+    /* pan: 2 bits per track */
     size_t p = 77;
     for (int i = 0; i < fmk->num_tracks; i++) {
         uint8_t b = d[p + i / 4];
@@ -94,11 +79,7 @@ int fmk_load(const char *filename, fmk_file_t *fmk)
         fmk->track_pan[i] = (b >> shift) & 0x03;
     }
 
-    /* track initial settings: one byte per track.  The settings block is
-       num_tracks bytes long, immediately following the 5 pan bytes (which end
-       at offset 81).  So settings start at 82 and the order list starts right
-       after them.  (18-track files: settings 82..99, order at 100;
-       20-track files: settings 82..101, order at 102.) */
+    /* type/OPL nibble follows the pan bytes. */
     p = 82;
     for (int i = 0; i < fmk->num_tracks; i++) {
         uint8_t v = d[p + i];
@@ -107,7 +88,8 @@ int fmk_load(const char *filename, fmk_file_t *fmk)
     }
     p = 82 + fmk->num_tracks;
 
-    /* order list */
+    /* FMKING.EXE ends the order list at any byte > 0x3F. */
+    memset(fmk->order, 0xFF, sizeof(fmk->order));
     for (int i = 0; i < fmk->order_len && (size_t)i < 255; i++)
         fmk->order[i] = d[p + i];
     p += fmk->order_len;
